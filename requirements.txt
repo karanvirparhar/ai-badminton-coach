@@ -1,0 +1,5 @@
+google-genai>=1.47.0,<2.0.0
+mediapipe==0.10.21
+numpy>=1.26,<2.0
+opencv-python>=4.10,<5.0
+streamlit>=1.41,<2.0
