@@ -5,36 +5,13 @@ import cv2
 import mediapipe as mp
 import numpy as np
 
+from biomechanics import calculate_angle, calculate_torsion
 
-class PerceptionCore:
+
+class PoseAnalyzer:
   def __init__(self, model_complexity=1, min_detection_confidence=0.5):
     self.model_complexity = model_complexity
     self.min_detection_confidence = min_detection_confidence
-
-  @staticmethod
-  def calculate_angle(point_a, point_b, point_c):
-    point_a = np.array(point_a)
-    point_b = np.array(point_b)
-    point_c = np.array(point_c)
-    radians = np.arctan2(
-        point_c[1] - point_b[1], point_c[0] - point_b[0]
-    ) - np.arctan2(
-        point_a[1] - point_b[1], point_a[0] - point_b[0]
-    )
-    angle = abs(radians * 180.0 / np.pi)
-    return 360 - angle if angle > 180 else angle
-
-  @staticmethod
-  def calculate_torsion(left_hip, right_hip, left_shoulder, right_shoulder):
-    hip_angle = np.degrees(np.arctan2(
-        right_hip[1] - left_hip[1], right_hip[0] - left_hip[0]
-    ))
-    shoulder_angle = np.degrees(np.arctan2(
-        right_shoulder[1] - left_shoulder[1],
-        right_shoulder[0] - left_shoulder[0],
-    ))
-    torsion = abs(shoulder_angle - hip_angle)
-    return 360 - torsion if torsion > 180 else torsion
 
   def analyze(self, video_path, segments=None, annotate=False):
     """Analyze the whole clip or selected frame ranges with shared pose math."""
@@ -205,9 +182,18 @@ class PerceptionCore:
       impact_data = min(frame_data, key=lambda metrics: metrics["wrist_y"])
       report["impact_frame"] = impact_data["frame_idx"]
       report["impact_elbow_angle"] = round(impact_data["elbow_angle"], 1)
+      # Normalized landmark heights at impact, for the shuttle-contact join.
+      report["impact_wrist_y_normalized"] = round(
+          impact_data["wrist_y"], 3
+      )
+      report["impact_nose_y_normalized"] = round(
+          impact_data["wrist_y"] + impact_data["contact_height_diff"], 3
+      )
     else:
       report["impact_frame"] = None
       report["impact_elbow_angle"] = 0.0
+      report["impact_wrist_y_normalized"] = None
+      report["impact_nose_y_normalized"] = None
     return report
 
   @staticmethod
@@ -227,6 +213,12 @@ class PerceptionCore:
             ),
             "contact_height_relative_to_head": round(
                 impact_data["contact_height_diff"], 3
+            ),
+            # Normalized landmark heights at impact, so shuttle positions
+            # (also normalizable by frame size) can be joined at contact.
+            "wrist_y_normalized": round(impact_data["wrist_y"], 3),
+            "nose_y_normalized": round(
+                impact_data["wrist_y"] + impact_data["contact_height_diff"], 3
             ),
         },
         "power_metrics": {
@@ -260,13 +252,13 @@ class PerceptionCore:
 
       return {
           "wrist_y": right_wrist[1],
-          "elbow_angle": self.calculate_angle(
+          "elbow_angle": calculate_angle(
               right_shoulder, right_elbow, right_wrist
           ),
-          "torsion_angle": self.calculate_torsion(
+          "torsion_angle": calculate_torsion(
               left_hip, right_hip, left_shoulder, right_shoulder
           ),
-          "lunge_knee_angle": self.calculate_angle(
+          "lunge_knee_angle": calculate_angle(
               right_hip, right_knee, right_ankle
           ),
           "contact_height_diff": nose[1] - right_wrist[1],

@@ -1,6 +1,8 @@
 import cv2
 from statistics import mean
-from perception import PerceptionCore
+
+from pose_analysis import PoseAnalyzer
+from shuttle_tracking import compact_summary, contact_metrics
 
 
 def segment_match_rallies(
@@ -79,24 +81,12 @@ def segment_match_rallies(
   return rallies
 
 
-def detect_video_mode(video_path):
-  capture = cv2.VideoCapture(video_path)
-  if not capture.isOpened():
-    capture.release()
-    raise ValueError("Could not open the selected video file.")
-
-  fps = capture.get(cv2.CAP_PROP_FPS) or 30
-  total_frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
-  capture.release()
-  duration_sec = total_frames / fps if total_frames > 0 else 0
-  return {
-      "mode": "Full Match" if duration_sec >= 180 else "Practice / Drill",
-      "duration_sec": duration_sec,
-  }
-
-
 def process_full_match(
-  video_path, perception=None, detected_rallies=None, annotate=False
+  video_path,
+  pose_analyzer=None,
+  detected_rallies=None,
+  shuttle_tracker=None,
+  annotate=False,
 ):
   rallies = detected_rallies or segment_match_rallies(video_path)
   if not rallies:
@@ -106,23 +96,41 @@ def process_full_match(
   cap = cv2.VideoCapture(video_path)
   fps = cap.get(cv2.CAP_PROP_FPS) or 30
   total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+  video_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+  video_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
   cap.release()
 
-  perception = perception or PerceptionCore()
-  result = perception.analyze(video_path, segments=rallies, annotate=annotate)
+  pose_analyzer = pose_analyzer or PoseAnalyzer()
+  result = pose_analyzer.analyze(video_path, segments=rallies, annotate=annotate)
   if result is None:
     return None
-  perception_telemetry, annotated_video_path = result
+  pose_telemetry, annotated_video_path = result
+
+  # Optional shuttle tracking over the detected rallies. The tracker budgets
+  # its frames (first 3, last 3, then longest) so long matches do not grow
+  # the analysis time unboundedly.
+  shuttle_by_rally = {}
+  positions_by_rally = {}
+  if shuttle_tracker is not None and shuttle_tracker.available:
+    shuttle_result = shuttle_tracker.track(video_path, segments=rallies)
+    for range_report in (shuttle_result or {}).get("ranges", []):
+      rally_id = range_report.get("rally_id")
+      if rally_id is not None:
+        shuttle_by_rally[rally_id] = compact_summary(range_report)
+        positions_by_rally[rally_id] = range_report.get("frames", [])
 
   match_rally_reports = []
   all_elbow_angles = []
-  for rally, segment in zip(rallies, perception_telemetry["segments"]):
+  for rally, segment in zip(rallies, pose_telemetry["segments"]):
     avg_rally_elbow = segment["avg_elbow_angle"]
     if avg_rally_elbow > 0:
       all_elbow_angles.append(avg_rally_elbow)
 
-    match_rally_reports.append({
+    report = {
         "rally_id": rally["rally_id"],
+        "start_frame": rally["start_frame"],
+        "end_frame": rally["end_frame"],
+        "impact_frame": segment["impact_frame"],
         "duration_sec": segment["duration_sec"],
         "avg_elbow_angle": avg_rally_elbow,
         "avg_torsion_angle": segment["avg_torsion_angle"],
@@ -131,7 +139,84 @@ def process_full_match(
         "status": (
             "Optimal" if avg_rally_elbow >= 155 else "Flaw: Bent arm detected"
         ),
-    })
+    }
+    if rally["rally_id"] in shuttle_by_rally:
+      report["shuttle_metrics"] = shuttle_by_rally[rally["rally_id"]]
+    # Join the rally's shuttle positions with its pose-estimated impact.
+    rally_positions = positions_by_rally.get(rally["rally_id"])
+    if rally_positions and segment["impact_frame"] is not None:
+      joined = contact_metrics(
+          rally_positions,
+          segment["impact_frame"],
+          fps,
+          video_width,
+          video_height,
+          nose_y=segment.get("impact_nose_y_normalized"),
+          wrist_y=segment.get("impact_wrist_y_normalized"),
+      )
+      if joined is not None:
+        report["contact_metrics"] = joined
+    match_rally_reports.append(report)
+
+  shuttle_summaries = list(shuttle_by_rally.values())
+  shuttle_summary = None
+  if shuttle_summaries:
+    shot_counts = [
+        summary.get("estimated_shots", 0) for summary in shuttle_summaries
+    ]
+    visibility_ratios = [
+        summary.get("visibility_ratio", 0.0)
+        for summary in shuttle_summaries
+    ]
+    mean_speeds = [
+        summary.get("mean_speed_frame_widths_per_sec", 0.0)
+        for summary in shuttle_summaries
+    ]
+    shuttle_summary = {
+        "rallies_with_shuttle_tracking": len(shuttle_summaries),
+        "total_estimated_shots": int(sum(shot_counts)),
+        "mean_visibility_ratio": round(mean(visibility_ratios), 3),
+        "overall_mean_shuttle_speed_frame_widths_per_sec": (
+            round(mean(mean_speeds), 3) if mean_speeds else 0.0
+        ),
+    }
+
+    # Early-vs-late contact trends: the fatigue story needs the same contact
+    # evidence from the rallies the fatigue indicator already compares.
+    # Outgoing shuttle speed (pixel-space power transfer) and contact height
+    # are averaged over the first three and last three rallies that carry
+    # contact metrics.
+    ordered = sorted(
+        (r for r in match_rally_reports if "contact_metrics" in r),
+        key=lambda r: r["rally_id"],
+    )
+
+    def _side_mean(rally_reports, key):
+      values = [
+          r["contact_metrics"].get(key) for r in rally_reports
+      ]
+      values = [v for v in values if v is not None]
+      return round(mean(values), 3) if values else None
+
+    early = ordered[:3]
+    late = ordered[-3:] if len(ordered) > 3 else []
+    early_speed = _side_mean(early, "outgoing_speed_frame_widths_per_sec")
+    late_speed = _side_mean(late, "outgoing_speed_frame_widths_per_sec")
+    if early_speed is not None and late_speed is not None:
+      shuttle_summary["outgoing_speed_early_rallies"] = early_speed
+      shuttle_summary["outgoing_speed_late_rallies"] = late_speed
+      if late_speed < early_speed * 0.9:
+        trend = "declining (possible fatigue)"
+      elif late_speed > early_speed * 1.1:
+        trend = "increasing"
+      else:
+        trend = "stable"
+      shuttle_summary["outgoing_speed_trend"] = trend
+    early_height = _side_mean(early, "shuttle_height_vs_head")
+    late_height = _side_mean(late, "shuttle_height_vs_head")
+    if early_height is not None and late_height is not None:
+      shuttle_summary["contact_height_vs_head_early_mean"] = early_height
+      shuttle_summary["contact_height_vs_head_late_mean"] = late_height
 
   match_telemetry = {
       "match_metadata": {
@@ -150,8 +235,10 @@ def process_full_match(
               else "Stable form throughout match"
           ),
       },
-      "clip_metadata": perception_telemetry["clip_metadata"],
+      "clip_metadata": pose_telemetry["clip_metadata"],
       "rally_breakdown": match_rally_reports,
   }
+  if shuttle_summary is not None:
+    match_telemetry["shuttle_summary"] = shuttle_summary
 
   return match_telemetry, annotated_video_path, rallies

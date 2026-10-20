@@ -1,22 +1,36 @@
-# AI Badminton Coach
+# AI Badminton Coach 🏸
 
-This app analyzes either a practice/drill clip or a full badminton match and gives coaching feedback using the selected Gemini or Ollama model.
+Upload a badminton video and get coaching tips from AI! The app looks at how you move, finds the key moments in your game, and asks an AI coach (Ollama or Gemini) for advice.
 
-## What the app does
+## How it works
 
-Practice mode runs shared pose and angle analysis directly over the uploaded clip and identifies its peak impact frame. Full-match mode first segments rallies, runs the same perception core over each rally, and aggregates the measurements into a match debrief. Each mode has a purpose-built coaching prompt.
+The app has two modes, picked automatically from the video length:
 
-When a video is selected, the app estimates its mode from duration: clips under three minutes are treated as practice/drills, and longer videos as matches. Full rally segmentation is deferred until **Analyze Video** is clicked so selecting a large match does not require scanning every frame first.
+- **Practice clip** (under 3 minutes): looks at your body position for each shot and finds the moment you hit the shuttle.
+- **Full match** (3 minutes or longer): splits the video into rallies, compares your movement early vs. late in the match, and reports how tiredness changed your form.
 
-The match analysis reports technical trends in the available telemetry; it does not infer shuttle placement or tactics that the video pipeline does not measure.
+If you set up shuttle tracking (see below), the app also follows the shuttle through the air. That lets it tell the AI things like how fast the shuttle left your racket, how high you made contact, and whether you slowed down near the end of the match.
+
+Here is how the code is organized:
+
+```
+app.py  ──►  pose_analysis (body pose)  ──►  biomechanics (angle math)
+   │                ▲
+   │                └── match_analysis (finds rallies, builds match report)
+   │                                    │
+   │                                    └── shuttle_tracking ──► tracknet_model (finds the shuttle)
+   └──►  coach (asks the AI for feedback)
+```
+
+Curious about the details? `DESIGN.md` explains the full design.
 
 ## What you need
 
 - Python 3.9 or newer
-- A practice clip or full-match video where the player is visible
-- One AI option:
-  - **Ollama:** Install and run Ollama on your computer. The app starts with `gemma4:31b` selected.
-  - **Gemini:** A Google AI Studio API key. You can change the Gemini model name in the app.
+- A badminton video where the player is visible
+- One of these AI options:
+  - **Ollama** (runs on your computer) — the app starts with `gemma4:31b`
+  - **Gemini** (needs a free API key from Google AI Studio)
 
 ## Set up the project
 
@@ -31,34 +45,48 @@ python -m pip install --no-compile -r requirements.txt
 
 ## Start Ollama
 
-Make sure Ollama is running, then download the model used by default:
+If you want to use Ollama, make sure it's running, then download the default model:
 
 ```bash
 ollama pull gemma4:31b
 ```
 
-This is a large model and may take a while to download. If you use another Ollama model, change the model name in the app's sidebar.
+This is a large model, so the download may take a while. You can pick a smaller model and change the name in the app's sidebar.
 
 ## Run the app
-
-With the virtual environment active, start Streamlit:
 
 ```bash
 streamlit run app.py
 ```
 
-The app opens in your browser. Ollama is selected by default. To use Gemini instead, choose **Gemini** in the sidebar, enter your API key, and check the model name.
+The app opens in your browser. Click **Browse files** to pick a video, then click **Analyze Video** and wait for your coaching report!
 
-Choose **Browse files** to select a local video. The file is read directly from disk, so large match videos do not need to be uploaded through the browser. Use **Open original video** to play the source in your default player. Generate an annotated video on demand, then open it from the same player link.
+## Optional: shuttle tracking
 
-## Video privacy
+Shuttle tracking uses a free research model called TrackNetV3. It is optional — the app works fine without it.
 
-Pose tracking and any requested annotated video are created on your computer. In practice mode, selected frames are sent to your local Ollama server or the video is uploaded to Gemini. In full-match mode, only the generated match telemetry is sent to the selected coach model. Only use videos you have permission to analyze.
+1. Install PyTorch:
+
+```bash
+python -m pip install --no-compile "torch>=2.0"
+```
+
+2. Download `TrackNetV3_ckpts.zip` from the [TrackNetV3 project](https://github.com/qaz812345/TrackNetV3) (the "checkpoints" link in its README). Unzip it and put `TrackNet_best.pt` into a folder called `models/`:
+
+```
+models/TrackNet_best.pt
+```
+
+That's it! When the app finds the model file, the sidebar will say shuttle tracking is on.
 
 ## Project files
 
-- `app.py` — Streamlit UI and mode router
-- `perception.py` — Shared `PerceptionCore` for MediaPipe pose extraction, angle math, and telemetry
-- `match_analysis.py` — Rally segmentation and match telemetry aggregation
-- `coach.py` — Practice/match prompts and Gemini/Ollama requests
-- `requirements.txt` — Python packages used by the project
+- `app.py` — the web app (buttons, sidebar, flow)
+- `pose_analysis.py` — finds body positions with MediaPipe
+- `biomechanics.py` — math for elbow and torso angles
+- `match_analysis.py` — splits matches into rallies, builds the match report
+- `shuttle_tracking.py` — follows the shuttle with TrackNet
+- `tracknet_model.py` — the TrackNet network, from the TrackNetV3 project (MIT license)
+- `coach.py` — writes the prompts and talks to the AI
+- `DESIGN.md` — detailed design notes for developers
+- `requirements.txt` — the Python packages the app needs

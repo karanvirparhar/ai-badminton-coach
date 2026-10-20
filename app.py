@@ -7,11 +7,13 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import cv2
 import streamlit as st
 
 from coach import CoachConsultation
-from match_analysis import detect_video_mode, process_full_match
-from perception import PerceptionCore
+from match_analysis import process_full_match
+from pose_analysis import PoseAnalyzer
+from shuttle_tracking import ShuttleTracker, compact_summary, contact_metrics
 
 
 def choose_local_video():
@@ -56,6 +58,22 @@ root.destroy()
   return result.stdout.strip()
 
 
+def detect_video_mode(video_path):
+  capture = cv2.VideoCapture(video_path)
+  if not capture.isOpened():
+    capture.release()
+    raise ValueError("Could not open the selected video file.")
+
+  fps = capture.get(cv2.CAP_PROP_FPS) or 30
+  total_frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
+  capture.release()
+  duration_sec = total_frames / fps if total_frames > 0 else 0
+  return {
+      "mode": "Full Match" if duration_sec >= 180 else "Practice / Drill",
+      "duration_sec": duration_sec,
+  }
+
+
 def classify_video(video_path):
   stat = Path(video_path).stat()
   signature = (str(Path(video_path).resolve()), stat.st_size, stat.st_mtime_ns)
@@ -73,6 +91,22 @@ def open_video_in_player(video_path):
     os.startfile(video_path)
   else:
     subprocess.Popen(["xdg-open", video_path])
+
+
+_shuttle_tracker_instance = None
+
+
+def get_shuttle_tracker():
+  """Return the app-wide shuttle tracker, or None if unavailable.
+
+  The tracker (and its loaded network) is kept for the app lifetime, but
+  availability is re-checked on every call so dropping the checkpoint into
+  models/ takes effect without an app restart.
+  """
+  global _shuttle_tracker_instance
+  if _shuttle_tracker_instance is None:
+    _shuttle_tracker_instance = ShuttleTracker()
+  return _shuttle_tracker_instance if _shuttle_tracker_instance.available else None
 
 
 @st.cache_resource
@@ -146,8 +180,18 @@ else:
   ).rstrip("/")
   ollama_model = st.sidebar.text_input("Ollama model", value=ollama_model)
   st.sidebar.caption(
-      "Ollama samples about 6 fps near estimated impact plus context frames. "
+      "Ollama receives a small set of sampled frames (dense near the "
+      "estimated impact for practice clips; impact-anchored frames per rally "
+      "for matches, preferring early and late rallies). Gemini receives the "
+      "full clip for practice and a rally-only highlight reel for matches. "
       "The local model must be running with its model pulled."
+  )
+
+if get_shuttle_tracker() is not None:
+  st.sidebar.caption(
+      "Shuttle tracking is enabled: TrackNetV3 (TrackNet stage) locates "
+      "the shuttle in prioritized rally frames, and its telemetry joins "
+      "the coaching prompts."
   )
 
 if st.button("Browse files", type="primary", key="browse_video"):
@@ -172,10 +216,6 @@ if video_path and not Path(video_path).is_file():
 if video_path is not None:
   st.caption(f"Selected video: {Path(video_path).name}")
   classification = classify_video(video_path)
-  if classification["mode"] == "Full Match":
-    st.info("We'll look across the match to see how your movement changes.")
-  else:
-    st.info("We'll focus on your technique in this clip.")
   analysis_model = gemini_model if backend == "Gemini" else ollama_model
   analysis_key = (
       str(Path(video_path).resolve()),
@@ -217,7 +257,7 @@ if video_path is not None:
               else None
           )
           with st.status("Creating your annotated video...", expanded=True):
-            result = PerceptionCore().analyze(
+            result = PoseAnalyzer().analyze(
                 video_path, segments=segments, annotate=True
             )
           if result is None:
@@ -255,11 +295,12 @@ if video_path is not None:
         with st.status("Reviewing your video...", expanded=True) as progress:
           if classification["mode"] == "Full Match":
             progress.update(
-          label="Looking at your rallies and movement..."
+                label="Looking at your rallies and movement..."
             )
             match_result = process_full_match(
                 video_path,
-                perception=PerceptionCore(),
+                pose_analyzer=PoseAnalyzer(),
+                shuttle_tracker=get_shuttle_tracker(),
             )
             if match_result is None:
               progress.update(
@@ -276,10 +317,12 @@ if video_path is not None:
             match_telemetry, rallies, _ = match_result
             telemetry = match_telemetry
             progress.update(label="Putting together your match feedback...")
-            feedback = consultation.generate_match_feedback(match_telemetry)
+            feedback = consultation.generate_match_feedback(
+                video_path, match_telemetry
+            )
           else:
             progress.update(label="Reviewing your movement and technique...")
-            result = PerceptionCore().analyze(video_path, annotate=False)
+            result = PoseAnalyzer().analyze(video_path, annotate=False)
             if result is None:
               progress.update(
                   label="We couldn't clearly see the player.",
@@ -294,6 +337,32 @@ if video_path is not None:
 
             telemetry, _ = result
             rallies = []
+            shuttle_tracker = get_shuttle_tracker()
+            if shuttle_tracker is not None:
+              progress.update(label="Tracking the shuttle in your clip...")
+              shuttle_result = shuttle_tracker.track(video_path)
+              if shuttle_result and shuttle_result.get("ranges"):
+                telemetry["shuttle_metrics"] = compact_summary(
+                    shuttle_result["ranges"][0]
+                )
+                # Join shuttle positions with the pose-estimated impact:
+                # contact height, reversal confirmation, and in/out speeds.
+                capture = cv2.VideoCapture(video_path)
+                video_width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
+                video_height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+                capture.release()
+                impact = telemetry.get("impact_metrics", {})
+                joined = contact_metrics(
+                    shuttle_result["ranges"][0].get("frames", []),
+                    impact.get("impact_frame"),
+                    telemetry["clip_metadata"]["fps"],
+                    video_width,
+                    video_height,
+                    nose_y=impact.get("nose_y_normalized"),
+                    wrist_y=impact.get("wrist_y_normalized"),
+                )
+                if joined is not None:
+                  telemetry["contact_metrics"] = joined
             progress.update(label="Putting together your coaching feedback...")
             feedback = consultation.generate_feedback(video_path, telemetry)
 
