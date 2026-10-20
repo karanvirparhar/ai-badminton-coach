@@ -6,7 +6,7 @@ import mediapipe as mp
 import numpy as np
 
 
-class PerceptionPipeline:
+class PerceptionCore:
   def __init__(self, model_complexity=1, min_detection_confidence=0.5):
     self.model_complexity = model_complexity
     self.min_detection_confidence = min_detection_confidence
@@ -36,8 +36,8 @@ class PerceptionPipeline:
     torsion = abs(shoulder_angle - hip_angle)
     return 360 - torsion if torsion > 180 else torsion
 
-  def analyze(self, video_path):
-    """Return telemetry and an annotated MP4 path, or None if pose is absent."""
+  def analyze(self, video_path, segments=None, annotate=False):
+    """Analyze the whole clip or selected frame ranges with shared pose math."""
     pose_api = mp.solutions.pose
     capture = cv2.VideoCapture(video_path)
     if not capture.isOpened():
@@ -59,78 +59,168 @@ class PerceptionPipeline:
         smooth_landmarks=True,
         min_detection_confidence=self.min_detection_confidence,
     )
-    output_file = tempfile.NamedTemporaryFile(suffix=".mp4", delete=False)
-    annotated_video_path = output_file.name
-    output_file.close()
-    writer = cv2.VideoWriter(
-        annotated_video_path,
-        cv2.VideoWriter_fourcc(*"avc1"),
-        fps,
-        (width, height),
-    )
-    if not writer.isOpened():
-      capture.release()
-      pose.close()
-      os.unlink(annotated_video_path)
-      raise RuntimeError("Could not create the pose-annotated output video.")
+    annotated_video_path = None
+    writer = None
+    if annotate:
+      output_file = tempfile.NamedTemporaryFile(suffix=".mp4", delete=False)
+      annotated_video_path = output_file.name
+      output_file.close()
+      scale = min(1.0, 640 / max(width, height))
+      output_size = (int(width * scale), int(height * scale))
+      output_frame_step = max(1, round(fps / 5))
+      writer = cv2.VideoWriter(
+          annotated_video_path,
+          cv2.VideoWriter_fourcc(*"avc1"),
+          fps / output_frame_step,
+          output_size,
+      )
+      if not writer.isOpened():
+        capture.release()
+        pose.close()
+        os.unlink(annotated_video_path)
+        raise RuntimeError("Could not create the pose-annotated output video.")
 
-    frame_data = []
+    if segments is None:
+      segment_specs = [{
+          "segment_id": 1,
+          "start_frame": 0,
+          "end_frame": total_frames - 1,
+      }]
+    else:
+      segment_specs = segments
+
+    segment_reports = []
+    practice_frame_data = []
     drawing_utils = mp.solutions.drawing_utils
-    frame_index = 0
     try:
-      while capture.isOpened():
-        read_ok, frame = capture.read()
-        if not read_ok:
-          break
+      for segment_index, segment in enumerate(segment_specs):
+        if segment_index:
+          pose.reset()
+        start_frame = max(0, int(segment["start_frame"]))
+        end_frame = min(total_frames - 1, int(segment["end_frame"]))
+        if start_frame > end_frame:
+          continue
 
-        results = pose.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-        frame_metrics = self._extract_frame_metrics(results, pose_api)
-        if results.pose_landmarks:
-          drawing_utils.draw_landmarks(
-              frame,
-              results.pose_landmarks,
-              pose_api.POSE_CONNECTIONS,
-              drawing_utils.DrawingSpec(color=(0, 255, 0), thickness=2),
-              drawing_utils.DrawingSpec(color=(0, 0, 255), thickness=2),
-          )
-          if frame_metrics:
-            self._draw_metrics(frame, frame_metrics)
-            frame_data.append({"frame_idx": frame_index, **frame_metrics})
-        else:
-          cv2.putText(
-              frame,
-              "Pose not detected",
-              (20, 35),
-              cv2.FONT_HERSHEY_SIMPLEX,
-              0.8,
-              (0, 0, 255),
-              2,
-              cv2.LINE_AA,
-          )
+        capture.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
+        segment_frame_data = []
+        for frame_index in range(start_frame, end_frame + 1):
+          read_ok, frame = capture.read()
+          if not read_ok:
+            break
 
-        writer.write(frame)
-        frame_index += 1
+          results = pose.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+          frame_metrics = self._extract_frame_metrics(results, pose_api)
+          if results.pose_landmarks:
+            if annotate:
+              drawing_utils.draw_landmarks(
+                  frame,
+                  results.pose_landmarks,
+                  pose_api.POSE_CONNECTIONS,
+                  drawing_utils.DrawingSpec(color=(0, 255, 0), thickness=2),
+                  drawing_utils.DrawingSpec(color=(0, 0, 255), thickness=2),
+              )
+            if frame_metrics:
+              if annotate:
+                self._draw_metrics(frame, frame_metrics)
+              segment_frame_data.append({
+                  "frame_idx": frame_index,
+                  **frame_metrics,
+              })
+          elif annotate:
+            cv2.putText(
+                frame,
+                "Pose not detected",
+                (20, 35),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.8,
+                (0, 0, 255),
+                2,
+                cv2.LINE_AA,
+            )
+
+          if writer is not None and frame_index % output_frame_step == 0:
+            if scale < 1.0:
+              frame = cv2.resize(
+                  frame, output_size, interpolation=cv2.INTER_AREA
+              )
+            writer.write(frame)
+
+        segment_reports.append(self._summarize_segment(
+            segment,
+            segment_index,
+            start_frame,
+            end_frame,
+            fps,
+            segment_frame_data,
+        ))
+        if segments is None:
+          practice_frame_data = segment_frame_data
     finally:
       capture.release()
       pose.close()
-      writer.release()
+      if writer is not None:
+        writer.release()
 
-    if not frame_data:
-      os.unlink(annotated_video_path)
+    if not any(report["frames_analyzed"] for report in segment_reports):
+      if annotated_video_path:
+        os.unlink(annotated_video_path)
       return None
 
-    impact_data = min(frame_data, key=lambda metrics: metrics["wrist_y"])
-    impact_elbow = impact_data["elbow_angle"]
     telemetry = {
         "clip_metadata": {
             "fps": fps,
             "total_frames": total_frames,
             "duration_sec": round(total_frames / fps, 2),
         },
+        "segments": segment_reports,
+    }
+    if segments is None:
+      telemetry.update(self._build_practice_telemetry(
+          practice_frame_data, telemetry["clip_metadata"]
+      ))
+    return telemetry, annotated_video_path
+
+  @staticmethod
+  def _summarize_segment(
+      segment, segment_index, start_frame, end_frame, fps, frame_data
+  ):
+    report = {
+        "segment_id": segment.get(
+            "rally_id", segment.get("segment_id", segment_index + 1)
+        ),
+        "start_frame": start_frame,
+        "end_frame": end_frame,
+        "duration_sec": round((end_frame - start_frame + 1) / fps, 2),
+        "frames_analyzed": len(frame_data),
+    }
+    for metric, output_key in (
+        ("elbow_angle", "avg_elbow_angle"),
+        ("torsion_angle", "avg_torsion_angle"),
+        ("lunge_knee_angle", "avg_lunge_knee_angle"),
+    ):
+      values = [frame[metric] for frame in frame_data]
+      report[output_key] = round(float(np.mean(values)), 1) if values else 0.0
+
+    if frame_data:
+      impact_data = min(frame_data, key=lambda metrics: metrics["wrist_y"])
+      report["impact_frame"] = impact_data["frame_idx"]
+      report["impact_elbow_angle"] = round(impact_data["elbow_angle"], 1)
+    else:
+      report["impact_frame"] = None
+      report["impact_elbow_angle"] = 0.0
+    return report
+
+  @staticmethod
+  def _build_practice_telemetry(frame_data, clip_metadata):
+    impact_data = min(frame_data, key=lambda metrics: metrics["wrist_y"])
+    impact_elbow = impact_data["elbow_angle"]
+    return {
         "detected_event": "Overhead Stroke (Smash/Clear)",
         "impact_metrics": {
             "impact_frame": impact_data["frame_idx"],
-            "timestamp_sec": round(impact_data["frame_idx"] / fps, 2),
+            "timestamp_sec": round(
+                impact_data["frame_idx"] / clip_metadata["fps"], 2
+            ),
             "elbow_angle_deg": round(impact_elbow, 1),
             "elbow_status": (
                 "Optimal" if impact_elbow >= 155 else "Flaw: Bent arm at contact"
@@ -150,7 +240,6 @@ class PerceptionPipeline:
             )
         },
     }
-    return telemetry, annotated_video_path
 
   def _extract_frame_metrics(self, results, pose_api):
     if not results.pose_landmarks:

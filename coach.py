@@ -15,6 +15,10 @@ class CoachConsultation:
 Give encouraging, specific, actionable feedback based only on the supplied
 video and pose telemetry. Distinguish visible evidence from estimates; do not
 claim to see shuttle contact if it is not visible."""
+  MATCH_SYSTEM_INSTRUCTION = """You are an experienced badminton match coach.
+Give encouraging, specific, actionable feedback based only on the supplied
+match telemetry. Discuss fatigue and technical trends without claiming evidence
+that is not present in the data."""
 
   def __init__(self, backend, model_name, api_key=None, base_url=None):
     self.backend = backend.lower()
@@ -29,6 +33,32 @@ claim to see shuttle contact if it is not visible."""
       return self._consult_ollama(video_path, telemetry)
     raise ValueError(f"Unsupported coaching provider: {self.backend}")
 
+  def generate_match_feedback(self, match_telemetry):
+    prompt = self.build_match_prompt(match_telemetry)
+    return self.generate_text_feedback(prompt, self.MATCH_SYSTEM_INSTRUCTION)
+
+  def generate_text_feedback(self, prompt, system_instruction):
+    if self.backend == "gemini":
+      if not self.api_key:
+        raise ValueError("A Gemini API key is required.")
+
+      response = genai.Client(api_key=self.api_key).models.generate_content(
+          model=self.model_name,
+          contents=prompt,
+          config=types.GenerateContentConfig(
+              system_instruction=system_instruction
+          ),
+      )
+      return response.text or ""
+
+    if self.backend == "ollama":
+      return self._request_ollama_chat([
+          {"role": "system", "content": system_instruction},
+          {"role": "user", "content": prompt},
+      ])
+
+    raise ValueError(f"Unsupported coaching provider: {self.backend}")
+
   @staticmethod
   def build_prompt(telemetry):
     return f"""Here is the pose telemetry extracted from the badminton swing:
@@ -41,6 +71,21 @@ sections:
 2. **Why It Matters:** Explain the effect on power, steepness, or control.
 3. **Actionable Mental Cue:** Give one concise physical cue.
 4. **Recommended Drill:** Suggest a specific practice routine."""
+
+  @staticmethod
+  def build_match_prompt(match_telemetry):
+    return f"""Here is the match telemetry, including per-rally measurements:
+{json.dumps(match_telemetry, indent=2)}
+
+Write a post-match tactical report with these sections:
+1. **Executive Summary:** Summarize match duration, rally count, stamina, and
+   consistency.
+2. **The Fatigue Breakdown:** Analyze late-rally trends in elbow angle and rally
+   duration, distinguishing measured trends from uncertainty.
+3. **Tactical & Technical Leaks:** Identify specific technical patterns shown by
+   the rally measurements. Do not infer tactics that the telemetry cannot show.
+4. **The Training Prescription:** Give two concrete drills tied to the observed
+   fatigue or form patterns."""
 
   def _consult_gemini(self, video_path, telemetry):
     if not self.api_key:
@@ -87,17 +132,20 @@ sections:
         "Sampling is denser near estimated impact. Use timestamps as context, "
         "not as proof of shuttle contact."
     )
+    return self._request_ollama_chat([
+        {"role": "system", "content": self.SYSTEM_INSTRUCTION},
+        {
+            "role": "user",
+            "content": prompt,
+            "images": [frame["image"] for frame in frames],
+        },
+    ])
+
+  def _request_ollama_chat(self, messages):
     request_body = json.dumps({
         "model": self.model_name,
         "stream": False,
-        "messages": [
-            {"role": "system", "content": self.SYSTEM_INSTRUCTION},
-            {
-                "role": "user",
-                "content": prompt,
-                "images": [frame["image"] for frame in frames],
-            },
-        ],
+        "messages": messages,
     }).encode("utf-8")
     request = Request(
         f"{self.base_url}/api/chat",
