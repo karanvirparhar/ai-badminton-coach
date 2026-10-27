@@ -1,4 +1,7 @@
+"""Find match rallies and combine pose and shuttle data into match reports."""
+
 import cv2
+from concurrent.futures import ThreadPoolExecutor
 from statistics import mean
 
 from pose_analysis import PoseAnalyzer
@@ -6,11 +9,21 @@ from shuttle_tracking import compact_summary, contact_metrics
 
 
 def segment_match_rallies(
-  video_path, motion_threshold=1.5, min_rally_duration_sec=2.0
+  video_path, motion_threshold=1.5, min_rally_duration_sec=2.0, stride=1
 ):
   """Scans a full match video and segments it into individual active rally chunks
 
   based on frame-to-frame pixel motion changes.
+
+  ``stride`` skips frames with cheap `cap.grab()` calls, decoding only every
+  stride-th frame for the diff. It defaults to **1** and should stay there:
+  the motion score grows with the interval between compared frames, so any
+  stride > 1 shifts the metric's scale — measured on the sample match, a
+  stride of 3 pushed slow between-rally walking above the "active"
+  threshold (quiet p95 ≈ 2.35 vs active p95 ≈ 1.91 score distributions),
+  fragmenting 33 real rallies into 64 bogus ones. The parameter remains
+  for experimentation; the safe segmentation speedup is none, because the
+  decode is the cost and the diff needs adjacent frames.
   """
   cap = cv2.VideoCapture(video_path)
   if not cap.isOpened():
@@ -19,13 +32,15 @@ def segment_match_rallies(
 
   fps = cap.get(cv2.CAP_PROP_FPS)
   fps = fps if fps > 0 else 30
+  stride = max(1, int(stride))
   rallies = []
   in_rally = False
   rally_start_frame = 0
-  consecutive_low_motion_frames = 0
-  gap_tolerance_frames = int(
-      fps * 1.5
-  )  # Allow 1.5s pause before cutting a rally
+  quiet_samples = 0
+  gap_tolerance_sec = 1.5
+  # Same 1.5 s pause tolerance, counted in decoded samples.
+  gap_tolerance_samples = max(1, round(fps * gap_tolerance_sec / stride))
+
   try:
     ret, prev_frame = cap.read()
     if not ret:
@@ -37,13 +52,21 @@ def segment_match_rallies(
 
     print("Scanning match video for rally boundaries...")
     while cap.isOpened():
-      ret, frame = cap.read()
+      # grab() advances without the full decode; only every stride-th
+      # frame pays for one.
+      ret = cap.grab()
       if not ret:
         break
       frame_idx += 1
+      if frame_idx % stride:
+        continue
+      ret, frame = cap.retrieve()
+      if not ret:
+        break
 
       gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
       gray = cv2.resize(gray, (320, 180))
+      # Large average pixel changes suggest play; a quiet gap marks a rally break.
       motion_score = cv2.absdiff(gray, prev_gray).mean()
       prev_gray = gray
 
@@ -51,11 +74,11 @@ def segment_match_rallies(
         if not in_rally:
           in_rally = True
           rally_start_frame = frame_idx
-        consecutive_low_motion_frames = 0
+        quiet_samples = 0
       elif in_rally:
-        consecutive_low_motion_frames += 1
-        if consecutive_low_motion_frames > gap_tolerance_frames:
-          rally_end_frame = frame_idx - consecutive_low_motion_frames
+        quiet_samples += 1
+        if quiet_samples > gap_tolerance_samples:
+          rally_end_frame = frame_idx - quiet_samples * stride
           rally_duration = (rally_end_frame - rally_start_frame) / fps
           if rally_duration >= min_rally_duration_sec:
             rallies.append({
@@ -67,12 +90,14 @@ def segment_match_rallies(
           in_rally = False
 
     if in_rally:
-      rally_duration = (frame_idx - rally_start_frame) / fps
+      # End on the last decoded frame, quantized to the stride grid.
+      last_decoded = frame_idx - (frame_idx % stride)
+      rally_duration = (last_decoded - rally_start_frame) / fps
       if rally_duration >= min_rally_duration_sec:
         rallies.append({
             "rally_id": len(rallies) + 1,
             "start_frame": rally_start_frame,
-            "end_frame": frame_idx,
+            "end_frame": last_decoded,
             "duration_sec": round(rally_duration, 2),
         })
   finally:
@@ -81,13 +106,55 @@ def segment_match_rallies(
   return rallies
 
 
+def group_rallies_into_sets(rallies, fps, set_break_gap_sec=60.0):
+  """Annotate rallies with ``set_id`` values, using long quiet gaps as breaks.
+
+  Players retrieve the shuttle and serve again within seconds between
+  rallies, but rest for about two minutes between sets — and switch court
+  ends at that break. A quiet gap longer than ``set_break_gap_sec`` seconds
+  is therefore treated as a set boundary: rallies after it belong to a new
+  set (and the chosen player may now stand at the other end of the court).
+  Rallies are annotated in place and the sets are returned as a list of
+  ``{"set_id", "rallies", "start_frame", "end_frame"}`` dicts.
+  """
+  set_id = 1
+  previous_end = None
+  for rally in rallies:
+    if previous_end is not None:
+      gap_sec = (rally["start_frame"] - previous_end) / fps
+      if gap_sec >= set_break_gap_sec:
+        set_id += 1
+    rally["set_id"] = set_id
+    previous_end = max(previous_end or 0, rally["end_frame"])
+
+  sets = []
+  current = None
+  for rally in rallies:
+    if current is None or rally["set_id"] != current["set_id"]:
+      current = {
+          "set_id": rally["set_id"],
+          "rallies": [],
+          "start_frame": rally["start_frame"],
+          "end_frame": rally["end_frame"],
+      }
+      sets.append(current)
+    current["rallies"].append(rally)
+    current["end_frame"] = max(current["end_frame"], rally["end_frame"])
+  return sets
+
+
 def process_full_match(
   video_path,
   pose_analyzer=None,
   detected_rallies=None,
   shuttle_tracker=None,
   annotate=False,
+  player_bbox=None,
+  player_appearance=None,
+  player_proportions=None,
+  player_embedding=None,
 ):
+  """Analyze each rally and return summary data, optional video, and ranges."""
   rallies = detected_rallies or segment_match_rallies(video_path)
   if not rallies:
     print("No valid rallies detected.")
@@ -100,19 +167,43 @@ def process_full_match(
   video_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
   cap.release()
 
+  # Sets are detected from the rally gaps before any pose analysis: the
+  # chosen player's tracker is re-identified once per set (players switch
+  # court ends at set breaks), not at every rally.
+  sets = group_rallies_into_sets(rallies, fps)
+
   pose_analyzer = pose_analyzer or PoseAnalyzer()
-  result = pose_analyzer.analyze(video_path, segments=rallies, annotate=annotate)
+
+  # Pose (CPU/XNNPACK) and shuttle tracking (MPS/GPU) use different
+  # hardware, so running them concurrently shortens wall time without
+  # changing either pipeline. Both open their own captures, so the streams
+  # stay independent; exceptions propagate unchanged from either.
+  shuttle_by_rally = {}
+  positions_by_rally = {}
+  tracks_shuttle = shuttle_tracker is not None and shuttle_tracker.available
+  with ThreadPoolExecutor(max_workers=2) as pool:
+    pose_future = pool.submit(
+        pose_analyzer.analyze,
+        video_path,
+        segments=rallies,
+        annotate=annotate,
+        player_bbox=player_bbox,
+        player_appearance=player_appearance,
+        player_proportions=player_proportions,
+        player_embedding=player_embedding,
+    )
+    shuttle_future = (
+        pool.submit(shuttle_tracker.track, video_path, segments=rallies)
+        if tracks_shuttle
+        else None
+    )
+    result = pose_future.result()
+    shuttle_result = shuttle_future.result() if shuttle_future else None
   if result is None:
     return None
   pose_telemetry, annotated_video_path = result
 
-  # Optional shuttle tracking over the detected rallies. The tracker budgets
-  # its frames (first 3, last 3, then longest) so long matches do not grow
-  # the analysis time unboundedly.
-  shuttle_by_rally = {}
-  positions_by_rally = {}
-  if shuttle_tracker is not None and shuttle_tracker.available:
-    shuttle_result = shuttle_tracker.track(video_path, segments=rallies)
+  if tracks_shuttle:
     for range_report in (shuttle_result or {}).get("ranges", []):
       rally_id = range_report.get("rally_id")
       if rally_id is not None:
@@ -121,6 +212,7 @@ def process_full_match(
 
   match_rally_reports = []
   all_elbow_angles = []
+  # Keep measurements grouped by rally so the coach can compare early and late play.
   for rally, segment in zip(rallies, pose_telemetry["segments"]):
     avg_rally_elbow = segment["avg_elbow_angle"]
     if avg_rally_elbow > 0:
@@ -128,6 +220,7 @@ def process_full_match(
 
     report = {
         "rally_id": rally["rally_id"],
+        "set_id": rally.get("set_id"),
         "start_frame": rally["start_frame"],
         "end_frame": rally["end_frame"],
         "impact_frame": segment["impact_frame"],
@@ -222,6 +315,7 @@ def process_full_match(
       "match_metadata": {
           "total_duration_min": round((total_frames / fps) / 60, 2),
           "total_rallies_analyzed": len(rallies),
+          "total_sets_detected": len(sets),
       },
       "macro_statistics": {
           "overall_avg_elbow_angle": (
@@ -238,6 +332,26 @@ def process_full_match(
       "clip_metadata": pose_telemetry["clip_metadata"],
       "rally_breakdown": match_rally_reports,
   }
+  if player_bbox is not None:
+    # Same honest coverage summary as practice mode, over the rally frames.
+    tracked = sum(r["frames_analyzed"] for r in match_rally_reports)
+    rally_frames = sum(
+        r["end_frame"] - r["start_frame"] + 1 for r in match_rally_reports
+    )
+    match_telemetry["player_tracking"] = {
+        "frames_tracked": tracked,
+        "frames_seen": rally_frames,
+        "coverage_ratio": (
+            round(tracked / rally_frames, 3) if rally_frames else 0.0
+        ),
+    }
+    set_identity = (
+        pose_telemetry.get("player_tracking", {}).get("set_identity")
+    )
+    if set_identity:
+      # How the chosen player was identified at each set's start, so a
+      # same-kit position guess after a side switch is never silent.
+      match_telemetry["player_tracking"]["set_identity"] = set_identity
   if shuttle_summary is not None:
     match_telemetry["shuttle_summary"] = shuttle_summary
 

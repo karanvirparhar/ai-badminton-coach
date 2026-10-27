@@ -1,6 +1,9 @@
+"""Build badminton coaching prompts and send them to Gemini or Ollama."""
+
 import base64
 import json
 import os
+import re
 import tempfile
 import time
 from urllib.error import HTTPError, URLError
@@ -27,83 +30,163 @@ REEL_MAX_DURATION_SEC = 600
 
 
 class CoachConsultation:
+  """Prepare practice or match feedback using the selected AI model."""
+
   SYSTEM_INSTRUCTION = """You are an experienced badminton coach.
 Give encouraging, specific, actionable feedback based only on the supplied
 video and pose telemetry. Distinguish visible evidence from estimates; do not
 claim to see shuttle contact if it is not visible."""
-  MATCH_SYSTEM_INSTRUCTION = """You are an experienced badminton match coach.
-Give encouraging, specific, actionable feedback based only on the supplied
-match telemetry, including any shuttle tracking telemetry. Discuss fatigue
-and technical trends without claiming evidence that is not present in the
-data. Shuttle shot counts and speeds are estimates, not measurements."""
+  MATCH_SYSTEM_INSTRUCTION = """You are an elite, certified BWF (Badminton World
+Federation) head coach and match analyst known for sharp, motivating, and highly
+practical feedback. Your goal is to review multi-rally match telemetry and write
+a post-match "locker-room debrief" directly to the player.
+CRITICAL RULE: Never output raw algorithm numbers or cryptic units (like 2.134
+speed index or 0.053 height index) directly to the player. Instead, translate
+all telemetry into intuitive physical and biomechanical terms (e.g., "your
+contact point dropped from well above your head down to your chest"). Keep the
+tone encouraging, direct, and constructive.
+Write the report as plain sections, not as a letter or memo: no title block
+such as "LOCKER-ROOM DEBRIEF", no "To:/From:/Subject:" lines, and no sign-off
+at the end; start directly with the first section's heading.
+Base every statement only on the supplied match telemetry, including any shuttle
+tracking telemetry: discuss fatigue and technical trends without claiming
+evidence that is not present in the data, and never describe set boundaries,
+shots, or rallies the telemetry does not show. Shuttle shot counts and speeds
+are estimates, not measurements."""
+
+  CHAT_SYSTEM_INSTRUCTION = """You are the student's elite, certified BWF
+(Badminton World Federation) head coach, chatting one-on-one after reviewing
+their video. Answer their questions about the video using the analysis
+telemetry (and, when attached, your earlier feedback), both provided below. Be
+warm, direct, and conversational.
+CRITICAL RULE: never quote raw algorithm numbers or cryptic units (like 2.134
+speed index or 0.053 height index) at the player; translate telemetry into
+intuitive physical and biomechanical terms (e.g., "your contact point dropped
+from well above your head down to your chest") — give exact figures only when
+the student explicitly asks for the raw data itself. Be honest about what the
+telemetry cannot show (it records body pose and, when available, tracked
+shuttle positions, all in pixel space), and do not invent events it cannot
+support. Frames from specific moments of the video may be attached to a
+question; describe only what is visible in them."""
 
   def __init__(self, backend, model_name, api_key=None, base_url=None):
     self.backend = backend.lower()
     self.model_name = model_name.strip()
     self.api_key = api_key
     self.base_url = (base_url or "http://localhost:11434").rstrip("/")
+    # The video behind the current chat (for sampling frames around the
+    # moments the student asks about); set by the chat entry points.
+    self._chat_video_path = None
+
+  def _practice_ollama_messages(self, video_path, telemetry):
+    prompt = self.build_prompt(telemetry)
+    frames = self.sample_video_frames(video_path, telemetry)
+    prompt += (
+        "\n\nThe attached images are sampled from the video in "
+        "chronological order. Their timestamps in seconds are: "
+        f"{', '.join(str(frame['timestamp_sec']) for frame in frames)}. "
+        "Sampling is denser near estimated impact. Use timestamps as "
+        "context, not as proof of shuttle contact."
+    )
+    return [
+        {"role": "system", "content": self.SYSTEM_INSTRUCTION},
+        {
+            "role": "user",
+            "content": prompt,
+            "images": [frame["image"] for frame in frames],
+        },
+    ]
+
+  def _match_ollama_messages(self, video_path, match_telemetry):
+    prompt = self.build_match_prompt(match_telemetry)
+    frames = self.sample_match_frames(video_path, match_telemetry)
+    frame_notes = ", ".join(
+        (
+            f"rally {frame['rally_id']} at {frame['timestamp_sec']}s"
+            if frame["rally_id"] is not None
+            else f"{frame['timestamp_sec']}s"
+        )
+        for frame in frames
+    )
+    prompt += (
+        "\n\nThe attached images are frames sampled from the rallies in "
+        f"match order. Their rallies and timestamps are: {frame_notes}. "
+        "Each rally contributes frames around its estimated moment of peak "
+        "effort (preparation, contact, follow-through) where available. "
+        "Frames are sparse samples, not continuous footage; use them as "
+        "visual context rather than as proof of shuttle contact or "
+        "placement."
+    )
+    return [
+        {"role": "system", "content": self.MATCH_SYSTEM_INSTRUCTION},
+        {
+            "role": "user",
+            "content": prompt,
+            "images": [frame["image"] for frame in frames],
+        },
+    ]
 
   def generate_feedback(self, video_path, telemetry):
-    prompt = self.build_prompt(telemetry)
+    # Use one mode-specific prompt, then send it through the chosen provider.
+    if self.backend == "ollama":
+      return self._request_ollama_chat(
+          self._practice_ollama_messages(video_path, telemetry)
+      )
     if self.backend == "gemini":
       return self._consult_gemini(
-          video_path, prompt, self.SYSTEM_INSTRUCTION
+          video_path, self.build_prompt(telemetry), self.SYSTEM_INSTRUCTION
       )
-    if self.backend == "ollama":
-      frames = self.sample_video_frames(video_path, telemetry)
-      prompt += (
-          "\n\nThe attached images are sampled from the video in "
-          "chronological order. Their timestamps in seconds are: "
-          f"{', '.join(str(frame['timestamp_sec']) for frame in frames)}. "
-          "Sampling is denser near estimated impact. Use timestamps as "
-          "context, not as proof of shuttle contact."
-      )
-      return self._request_ollama_chat([
-          {"role": "system", "content": self.SYSTEM_INSTRUCTION},
-          {
-              "role": "user",
-              "content": prompt,
-              "images": [frame["image"] for frame in frames],
-          },
-      ])
     raise ValueError(f"Unsupported coaching provider: {self.backend}")
 
   def generate_match_feedback(self, video_path, match_telemetry):
-    prompt = self.build_match_prompt(match_telemetry)
+    # Match feedback can use the rally reel and match-wide telemetry together.
+    if self.backend == "ollama":
+      return self._request_ollama_chat(
+          self._match_ollama_messages(video_path, match_telemetry)
+      )
     if self.backend == "gemini":
       return self._consult_gemini(
           video_path,
-          prompt,
+          self.build_match_prompt(match_telemetry),
           self.MATCH_SYSTEM_INSTRUCTION,
           rallies=match_telemetry.get("rally_breakdown"),
       )
+    raise ValueError(f"Unsupported coaching provider: {self.backend}")
+
+  def stream_feedback(self, video_path, telemetry):
+    """Yield the practice report incrementally as the model writes it.
+
+    Streaming the report (instead of waiting for the full text) is the
+    single biggest responsiveness win: the total generation time is the
+    same, but the student starts reading within seconds.
+    """
     if self.backend == "ollama":
-      frames = self.sample_match_frames(video_path, match_telemetry)
-      frame_notes = ", ".join(
-          (
-              f"rally {frame['rally_id']} at {frame['timestamp_sec']}s"
-              if frame["rally_id"] is not None
-              else f"{frame['timestamp_sec']}s"
-          )
-          for frame in frames
+      yield from self._stream_ollama(
+          self._practice_ollama_messages(video_path, telemetry)
       )
-      prompt += (
-          "\n\nThe attached images are frames sampled from the rallies in "
-          f"match order. Their rallies and timestamps are: {frame_notes}. "
-          "Each rally contributes frames around its estimated moment of peak "
-          "effort (preparation, contact, follow-through) where available. "
-          "Frames are sparse samples, not continuous footage; use them as "
-          "visual context rather than as proof of shuttle contact or "
-          "placement."
+      return
+    if self.backend == "gemini":
+      yield from self._stream_gemini(
+          video_path, self.build_prompt(telemetry), self.SYSTEM_INSTRUCTION
       )
-      return self._request_ollama_chat([
-          {"role": "system", "content": self.MATCH_SYSTEM_INSTRUCTION},
-          {
-              "role": "user",
-              "content": prompt,
-              "images": [frame["image"] for frame in frames],
-          },
-      ])
+      return
+    raise ValueError(f"Unsupported coaching provider: {self.backend}")
+
+  def stream_match_feedback(self, video_path, match_telemetry):
+    """Yield the match report incrementally as the model writes it."""
+    if self.backend == "ollama":
+      yield from self._stream_ollama(
+          self._match_ollama_messages(video_path, match_telemetry)
+      )
+      return
+    if self.backend == "gemini":
+      yield from self._stream_gemini(
+          video_path,
+          self.build_match_prompt(match_telemetry),
+          self.MATCH_SYSTEM_INSTRUCTION,
+          rallies=match_telemetry.get("rally_breakdown"),
+      )
+      return
     raise ValueError(f"Unsupported coaching provider: {self.backend}")
 
   def generate_text_feedback(self, prompt, system_instruction):
@@ -129,9 +212,281 @@ data. Shuttle shot counts and speeds are estimates, not measurements."""
     raise ValueError(f"Unsupported coaching provider: {self.backend}")
 
   @staticmethod
+  def build_chat_context(telemetry, feedback=None):
+    """Combine the analysis evidence the coach needs to answer follow-ups.
+
+    The coach report is attached when it exists; before it does (the user
+    can chat as soon as the telemetry is extracted), the coach answers from
+    the telemetry and any attached frames alone.
+    """
+    if feedback:
+      opening = (
+          "The feedback you gave the student after the analysis:\n"
+          + feedback
+      )
+    else:
+      opening = (
+          "You have reviewed the video's telemetry but have not yet given "
+          "the student a full written report; answer their questions from "
+          "the telemetry and any attached frames."
+      )
+    return (
+        opening
+        + "\n\n"
+        + "The telemetry you measured during the analysis (pose, and "
+        "shuttle tracking where available):\n"
+        + json.dumps(telemetry)
+    )
+
+  @staticmethod
+  def mentioned_timestamps(text, telemetry=None):
+    """Return the video seconds a student's message refers to.
+
+    Understands clock times ("4:30", "1:02:03"), bare seconds ("7s",
+    "12 seconds"), frame numbers ("frame 200"), and — in match mode — rally
+    references ("rally 4"), mapped through the telemetry's rally breakdown
+    to that rally's estimated impact moment.
+    """
+    if not text:
+      return []
+    metadata = (telemetry or {}).get("clip_metadata") or {}
+    fps = float(metadata.get("fps") or 30.0)
+    seconds = []
+
+    def add(value):
+      if value is not None and 0 <= value < 24 * 3600:
+        seconds.append(round(float(value), 2))
+
+    for match in re.finditer(r"(?:(\d+):)?(\d{1,2}):(\d{2})", text):
+      hours = int(match.group(1)) if match.group(1) else 0
+      minutes, secs = int(match.group(2)), int(match.group(3))
+      add(hours * 3600 + minutes * 60 + secs)
+
+    for match in re.finditer(
+        r"(\d+(?:\.\d+)?)\s*(?:s\b|sec\b|secs\b|second\b|seconds\b)",
+        text,
+        re.IGNORECASE,
+    ):
+      add(float(match.group(1)))
+
+    for match in re.finditer(r"frame\s+(\d+)", text, re.IGNORECASE):
+      add(int(match.group(1)) / fps)
+
+    breakdown = (telemetry or {}).get("rally_breakdown") or []
+    for match in re.finditer(r"rally\s*#?\s*(\d+)", text, re.IGNORECASE):
+      rally_id = int(match.group(1))
+      rally = next(
+          (item for item in breakdown if item.get("rally_id") == rally_id),
+          None,
+      )
+      if not rally:
+        continue
+      if rally.get("impact_frame") is not None:
+        add(rally["impact_frame"] / fps)
+      elif rally.get("start_frame") is not None:
+        end_frame = rally.get("end_frame", rally["start_frame"])
+        add((rally["start_frame"] + end_frame) / 2 / fps)
+
+    return sorted(set(seconds))
+
+  @staticmethod
+  def sample_frames_around(
+      video_path,
+      timestamps_sec,
+      window_sec=0.6,
+      sample_fps=5,
+      max_frames=8,
+      max_dimension=FRAME_MAX_DIMENSION,
+  ):
+    """Sample frames around each mentioned timestamp for the chat context.
+
+    Each moment contributes frames over ``window_sec`` on either side at
+    ``sample_fps``; the total is capped at ``max_frames`` by keeping an even
+    spread, and every frame is downscaled/JPEG-encoded with the shared Ollama
+    budget. Returns [] when the video cannot be read or no timestamp is in
+    range.
+    """
+    times = [t for t in (timestamps_sec or []) if t is not None]
+    if not times or not video_path:
+      return []
+    capture = cv2.VideoCapture(video_path)
+    if not capture.isOpened():
+      capture.release()
+      return []
+    try:
+      fps = capture.get(cv2.CAP_PROP_FPS) or 30.0
+      total_frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
+      if total_frames <= 0:
+        return []
+      duration = (total_frames - 1) / fps
+      step = max(1, round(fps / sample_fps))
+      indices = set()
+      for time_sec in times:
+        if time_sec < 0 or time_sec > duration:
+          continue
+        start = max(0, round((time_sec - window_sec) * fps))
+        end = min(total_frames - 1, round((time_sec + window_sec) * fps))
+        indices.update(range(start, end + 1, step))
+        indices.add(min(total_frames - 1, max(0, round(time_sec * fps))))
+      if not indices:
+        return []
+      indices = sorted(indices)
+      if len(indices) > max_frames:
+        picks = sorted(set(
+            int(offset)
+            for offset in np.linspace(0, len(indices) - 1, num=max_frames)
+        ))
+        indices = [indices[offset] for offset in picks]
+      frames = []
+      for index in indices:
+        record = CoachConsultation._encode_frame(
+            capture, index, fps, max_dimension
+        )
+        if record is not None:
+          frames.append(record)
+      return frames
+    finally:
+      capture.release()
+
+  def _chat_ollama_messages(self, telemetry, feedback, messages):
+    context = self.build_chat_context(telemetry, feedback)
+    question = next(
+        (message for message in reversed(messages)
+         if message.get("role") == "user"),
+        None,
+    )
+    frames = []
+    if question is not None and self._chat_video_path:
+      frames = self.sample_frames_around(
+          self._chat_video_path,
+          self.mentioned_timestamps(question.get("content", ""), telemetry),
+      )
+    chat_messages = [
+        {
+            "role": "system",
+            "content": self.CHAT_SYSTEM_INSTRUCTION + "\n\n" + context,
+        }
+    ]
+    for message in messages:
+      content = message.get("content", "")
+      entry = {"role": message.get("role", "user"), "content": content}
+      if frames and message is question:
+        entry["content"] = (
+            content
+            + "\n\n[Frames from the moment you asked about are attached: "
+            + ", ".join(f"{frame['timestamp_sec']}s" for frame in frames)
+            + ".]"
+        )
+        entry["images"] = [frame["image"] for frame in frames]
+      chat_messages.append(entry)
+    return chat_messages
+
+  def generate_chat_reply(self, video_path, telemetry, feedback, messages):
+    """Answer a follow-up question about the analyzed video.
+
+    ``messages`` is the chat history (``user``/``assistant`` content dicts),
+    ending with the student's new question. The analysis telemetry and the
+    earlier coach feedback are attached as context for every reply. When the
+    question refers to a moment in the video ("at 7 seconds", "rally 3",
+    "frame 200"), frames around that moment are sampled and attached so the
+    coach can look at what the student is asking about.
+    """
+    if not messages:
+      raise ValueError("A chat history is required.")
+    self._chat_video_path = video_path
+    if self.backend == "ollama":
+      return self._request_ollama_chat(
+          self._chat_ollama_messages(telemetry, feedback, messages)
+      )
+    if self.backend == "gemini":
+      yield_frames = self._chat_gemini_contents(
+          telemetry, feedback, messages
+      )
+      if not self.api_key:
+        raise ValueError("A Gemini API key is required.")
+      client = genai.Client(api_key=self.api_key)
+      response = client.models.generate_content(
+          model=self.model_name,
+          contents=yield_frames,
+          config=types.GenerateContentConfig(
+              system_instruction=self.CHAT_SYSTEM_INSTRUCTION + "\n\n"
+              + self.build_chat_context(telemetry, feedback)
+          ),
+      )
+      return response.text or ""
+
+    raise ValueError(f"Unsupported coaching provider: {self.backend}")
+
+  def stream_chat_reply(self, video_path, telemetry, feedback, messages):
+    """Yield a chat answer incrementally as the model writes it."""
+    if not messages:
+      raise ValueError("A chat history is required.")
+    self._chat_video_path = video_path
+    if self.backend == "ollama":
+      yield from self._stream_ollama(
+          self._chat_ollama_messages(telemetry, feedback, messages)
+      )
+      return
+    if self.backend == "gemini":
+      contents = self._chat_gemini_contents(telemetry, feedback, messages)
+      if not self.api_key:
+        raise ValueError("A Gemini API key is required.")
+      client = genai.Client(api_key=self.api_key)
+      stream = client.models.generate_content_stream(
+          model=self.model_name,
+          contents=contents,
+          config=types.GenerateContentConfig(
+              system_instruction=self.CHAT_SYSTEM_INSTRUCTION + "\n\n"
+              + self.build_chat_context(telemetry, feedback)
+          ),
+      )
+      for chunk in stream:
+        text = chunk.text
+        if text:
+          yield text
+      return
+    raise ValueError(f"Unsupported coaching provider: {self.backend}")
+
+  def _chat_gemini_contents(self, telemetry, feedback, messages):
+    """Build the Gemini multi-turn contents for a chat request."""
+    context = self.build_chat_context(telemetry, feedback)
+    question = next(
+        (message for message in reversed(messages)
+         if message.get("role") == "user"),
+        None,
+    )
+    frames = []
+    if question is not None and self._chat_video_path:
+      frames = self.sample_frames_around(
+          self._chat_video_path,
+          self.mentioned_timestamps(question.get("content", ""), telemetry),
+      )
+    contents = []
+    for message in messages:
+      parts = [types.Part.from_text(text=message.get("content", ""))]
+      if frames and message is question:
+        parts.extend(
+            types.Part.from_bytes(
+                data=base64.b64decode(frame["image"]),
+                mime_type="image/jpeg",
+            )
+            for frame in frames
+        )
+        parts.append(types.Part.from_text(text=(
+            "Frames around the moment asked about, at "
+            + ", ".join(f"{frame['timestamp_sec']}s" for frame in frames)
+            + "."
+        )))
+      contents.append(types.Content(
+          role="user" if message.get("role") == "user" else "model",
+          parts=parts,
+      ))
+    return contents
+
+  @staticmethod
   def build_prompt(telemetry):
     return f"""Here is the pose telemetry extracted from the badminton swing:
-{json.dumps(telemetry, indent=2)}
+{json.dumps(telemetry)}
 
 Analyze the supplied video and telemetry. Structure your response with these
 sections:
@@ -154,32 +509,49 @@ comparison only. Weigh the feedback by ``evidence_quality``."""
 
   @staticmethod
   def build_match_prompt(match_telemetry):
-    return f"""Here is the match telemetry, including per-rally measurements:
+    sets_detected = match_telemetry.get("match_metadata", {}).get(
+        "total_sets_detected"
+    )
+    if not sets_detected:
+      sets_detected = "an unknown number of"
+    return f"""Here is the raw match telemetry JSON extracted from my match
+(which includes {sets_detected} detected sets):
 {json.dumps(match_telemetry, indent=2)}
 
-Write a post-match tactical report with these sections:
-1. **Executive Summary:** Summarize match duration, rally count, stamina, and
-   consistency.
-2. **The Fatigue Breakdown:** Analyze late-rally trends in elbow angle and rally
-   duration, distinguishing measured trends from uncertainty.
-3. **Tactical & Technical Leaks:** Identify specific technical patterns shown by
-   the rally measurements. Do not infer tactics that the telemetry cannot show.
-4. **The Training Prescription:** Give two concrete drills tied to the observed
-   fatigue or form patterns.
-5. **Shuttle & Rally Pace:** Where shuttle telemetry (per-rally visibility,
-   estimated shot counts, shuttle speeds) is attached, use it to discuss rally
-   pace and shot volume, and how they change through the match. Shot counts
-   and speeds are pixel-space estimates from shuttle tracking, not
-   measurements of real-world speed; say nothing about shuttle movement if
-   the telemetry is absent. Per-rally ``contact_metrics`` join the shuttle
-   to each rally's estimated impact (reversal confirmation, contact height,
-   outgoing speed); ``shuttle_summary``'s early-vs-late outgoing-speed and
-   contact-height trends are direct evidence for the fatigue analysis —
-   prefer them over whole-match averages, and weigh them by
-   ``evidence_quality``.
+Please write an engaging, high-impact post-match coaching report using the
+following structure:
 
-Where video or sampled frames are attached, use them as visual context and
-describe only what is visible."""
+1. **The Match Story (Overview):**
+   - A quick, motivating summary of the overall effort, match dynamic, and how
+   the momentum evolved from the opening rally through the final point.
+2. **Set-by-Set Breakdown:**
+   - Analyze how your performance, technical execution (like elbow extension),
+   and consistency shifted across each set played. If it went to 3 sets,
+   highlight how stamina held up in the decider.
+3. **Where the Match Slipped (Fatigue & Form Breakdown):**
+   - Analyze how physical fatigue affected performance over time. Translate
+   shuttle speed and contact height trends into clear physical terms (e.g.,
+   hitting late, losing reach, or arm-muscular fatigue).
+4. **The Core Technical Leak:**
+   - Highlight the single biggest mechanical flaw that cost points (e.g., the
+   bent-arm impact in late rallies) and explain why it hurt your performance
+   on court.
+5. **Your Training Action Plan:**
+   - Give 2 specific, highly actionable drills or mindset shifts to fix these
+   exact leaks before the next training session.
+
+Rules for reading the telemetry: base the set-by-set breakdown strictly on the
+``set_id`` groupings present in the rally data — if only one set was detected,
+compare how play evolved from the opening rallies to the closing ones instead
+of describing set boundaries that do not exist. Shuttle shot counts and speeds
+are pixel-space estimates from shuttle tracking, not real-world measurements;
+say nothing about shuttle movement if the telemetry is absent. Per-rally
+``contact_metrics`` join the shuttle to each rally's estimated impact
+(direction-reversal confirmation, contact height relative to the head, outgoing
+speed); ``shuttle_summary``'s early-vs-late outgoing-speed and contact-height
+trends are the direct evidence for the fatigue analysis — prefer them over
+whole-match averages. Where video or sampled frames are attached, use them as
+visual context and describe only what is visible."""
 
   def _consult_gemini(self, video_path, prompt, system_instruction, rallies=None):
     """Send a prompt with video to Gemini.
@@ -224,6 +596,97 @@ describe only what is visible."""
           ),
       )
       return response.text or ""
+    finally:
+      if reel_path and os.path.exists(reel_path):
+        os.unlink(reel_path)
+      if video_file is not None and video_file.name:
+        try:
+          client.files.delete(name=video_file.name)
+        except Exception:
+          pass
+
+  def _stream_ollama(self, messages):
+    """Yield Ollama chat deltas as they arrive (NDJSON stream)."""
+    request_body = json.dumps({
+        "model": self.model_name,
+        "stream": True,
+        "messages": messages,
+    }).encode("utf-8")
+    request = Request(
+        f"{self.base_url}/api/chat",
+        data=request_body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+      with urlopen(request, timeout=900) as response:
+        for raw_line in response:
+          line = raw_line.decode("utf-8", errors="replace").strip()
+          if not line:
+            continue
+          try:
+            chunk = json.loads(line)
+          except ValueError:
+            continue
+          if chunk.get("error"):
+            raise RuntimeError(f"Ollama stream error: {chunk['error']}")
+          delta = chunk.get("message", {}).get("content", "")
+          if delta:
+            yield delta
+    except HTTPError as error:
+      details = error.read().decode("utf-8", errors="replace")
+      raise RuntimeError(f"Ollama returned HTTP {error.code}: {details}") from error
+    except URLError as error:
+      raise RuntimeError(
+          f"Could not connect to Ollama at {self.base_url}. "
+          "Start Ollama and try again."
+      ) from error
+
+  def _stream_gemini(self, video_path, prompt, system_instruction, rallies=None):
+    """Yield a Gemini video-grounded response incrementally.
+
+    Shares the sync path's upload/reel handling (`_consult_gemini`):
+    match prompts are condensed into the rally reel before upload, with
+    the original video as fallback.
+    """
+    if not self.api_key:
+      raise ValueError("A Gemini API key is required.")
+
+    upload_path = video_path
+    reel_path = None
+    if rallies:
+      reel_path = self.build_match_reel(video_path, rallies)
+      if reel_path:
+        upload_path = reel_path
+
+    client = genai.Client(api_key=self.api_key)
+    video_file = None
+    try:
+      video_file = client.files.upload(file=upload_path)
+      while video_file.state and video_file.state.name == "PROCESSING":
+        time.sleep(2)
+        video_file = client.files.get(name=video_file.name)
+
+      if video_file.state and video_file.state.name != "ACTIVE":
+        raise RuntimeError(
+            f"Gemini video processing failed: {video_file.state.name}"
+        )
+
+      video_part = types.Part.from_uri(
+          file_uri=video_file.uri,
+          mime_type=video_file.mime_type or "video/mp4",
+      )
+      stream = client.models.generate_content_stream(
+          model=self.model_name,
+          contents=[video_part, prompt],
+          config=types.GenerateContentConfig(
+              system_instruction=system_instruction
+          ),
+      )
+      for chunk in stream:
+        text = chunk.text
+        if text:
+          yield text
     finally:
       if reel_path and os.path.exists(reel_path):
         os.unlink(reel_path)

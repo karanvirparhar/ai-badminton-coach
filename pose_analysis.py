@@ -1,20 +1,69 @@
+"""Extract body poses and movement measurements from badminton videos.
+
+PoseAnalyzer shares the same frame-processing and angle calculations between
+practice clips and selected match rallies, with optional annotated video output.
+When a player bbox is supplied (from the app's player picker), the analysis
+follows that player with a moving crop window instead of whoever happens to be
+most prominent in the frame.
+"""
+
 import os
 import tempfile
+from types import SimpleNamespace
 
 import cv2
 import mediapipe as mp
 import numpy as np
 
 from biomechanics import calculate_angle, calculate_torsion
+from player_tracking import PlayerCropTracker
 
 
 class PoseAnalyzer:
+  """Extract body landmarks and calculate movement metrics for video frames."""
+
   def __init__(self, model_complexity=1, min_detection_confidence=0.5):
     self.model_complexity = model_complexity
     self.min_detection_confidence = min_detection_confidence
 
-  def analyze(self, video_path, segments=None, annotate=False):
-    """Analyze the whole clip or selected frame ranges with shared pose math."""
+  def analyze(
+      self,
+      video_path,
+      segments=None,
+      annotate=False,
+      player_bbox=None,
+      player_appearance=None,
+      player_proportions=None,
+      frame_stride=None,
+      player_embedding=None,
+  ):
+    """Analyze the whole clip or selected frame ranges with shared pose math.
+
+    `player_bbox` is a normalized [x, y, w, h] box around the player to
+    follow, as produced by `player_tracking.find_player_tracking_candidates`;
+    `player_appearance`, `player_proportions`, and `player_embedding` are
+    that player's shirt-color and body-shape descriptors and OSNet person
+    embedding from the same snapshot. When a player is given, pose
+    detection follows that player (by OSNet person re-identification at
+    each set's start, falling back through shirt color, body
+    proportions, and position when kits are identical, then a moving
+    window) so the telemetry (and any annotated video) stays with them
+    through the whole video, across court-end swaps between sets.
+
+    `frame_stride` skips pose detection on intervening frames with cheap
+    `grab()` calls (default **1** — see the note below). Analysis currently
+    requires dense frames: the impact estimate is a wrist-height *minimum*
+    over the trajectory, MediaPipe's landmark smoothing is a temporal
+    filter keyed to uniform frame timing, and the player tracker's drift
+    gates are per-frame tuned — measured on the sample clip, a stride of 2
+    moved the estimated impact frame by 34 frames and the impact elbow by
+    ~17° even with stride-scaled gates, so striding is not shipped. The
+    parameter stays for future experimentation (e.g. smoothing disabled).
+    Annotated output always uses stride 1 (it renders every frame).
+    """
+    if frame_stride is None:
+      frame_stride = 1
+    frame_stride = max(1, int(frame_stride))
     pose_api = mp.solutions.pose
     capture = cv2.VideoCapture(video_path)
     if not capture.isOpened():
@@ -69,25 +118,81 @@ class PoseAnalyzer:
     segment_reports = []
     practice_frame_data = []
     drawing_utils = mp.solutions.drawing_utils
+    tracked_frames = 0
+    seen_frames = 0
+    # Per-set tracker lifecycle: None until the first segment with a picked
+    # player; recreated when the set changes.
+    player_tracker = None
+    tracked_set_id = None
+    needs_relock = False
+    segment_identity_note = None
+    identity_notes = {}
     try:
       for segment_index, segment in enumerate(segment_specs):
         if segment_index:
+          # Start fresh so pose smoothing from one rally cannot affect the next.
           pose.reset()
         start_frame = max(0, int(segment["start_frame"]))
         end_frame = min(total_frames - 1, int(segment["end_frame"]))
         if start_frame > end_frame:
           continue
 
+        # Tracker lifecycle follows the SET structure: a fresh tracker is
+        # created when the set changes (players switch court ends between
+        # sets, so the chosen player is re-identified by appearance there),
+        # and carried across the rallies inside a set, where `relock`
+        # (continuity first, appearance as fallback) re-finds them at each
+        # rally start. Practice analysis (whole clip) keeps honest absence:
+        # a solo clip can genuinely feature the picked player off-frame.
+        segment_set_id = segment.get("set_id")
+        if player_bbox is not None and (
+            player_tracker is None
+            or segment_set_id != tracked_set_id
+        ):
+          player_tracker = PlayerCropTracker(
+              pose,
+              player_bbox,
+              player_appearance,
+              player_proportions,
+              absent_ok=segments is None,
+              frame_stride=frame_stride,
+              seed_embedding=player_embedding,
+          )
+          tracked_set_id = segment_set_id
+          needs_relock = False
+          segment_identity_note = None
+        elif player_tracker is not None and player_bbox is not None:
+          needs_relock = True
+          segment_identity_note = None
         capture.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
         segment_frame_data = []
         for frame_index in range(start_frame, end_frame + 1):
+          if frame_stride > 1 and (frame_index - start_frame) % frame_stride:
+            # Cheap advance: skip the decode for non-analyzed frames.
+            if not capture.grab():
+              break
+            continue
           read_ok, frame = capture.read()
           if not read_ok:
             break
+          seen_frames += 1
 
-          results = pose.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+          if player_tracker is not None:
+            # Follow the chosen player: the detector sees their window, and
+            # the returned landmarks already carry full-frame coordinates.
+            # None means the chosen player could not be confirmed in this
+            # frame; skip it rather than analyzing someone else.
+            if needs_relock:
+              frame_landmarks = player_tracker.relock(frame)
+              needs_relock = False
+            else:
+              frame_landmarks = player_tracker.track(frame)
+            results = SimpleNamespace(pose_landmarks=frame_landmarks)
+          else:
+            results = pose.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
           frame_metrics = self._extract_frame_metrics(results, pose_api)
           if results.pose_landmarks:
+            tracked_frames += 1
             if annotate:
               drawing_utils.draw_landmarks(
                   frame,
@@ -106,7 +211,11 @@ class PoseAnalyzer:
           elif annotate:
             cv2.putText(
                 frame,
-                "Pose not detected",
+                (
+                    "Selected player not visible"
+                    if player_tracker is not None
+                    else "Pose not detected"
+                ),
                 (20, 35),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.8,
@@ -130,6 +239,17 @@ class PoseAnalyzer:
             fps,
             segment_frame_data,
         ))
+        if (
+            player_bbox is not None
+            and player_tracker is not None
+            and player_tracker.identity_note
+        ):
+          # How identity was resolved for this set (shirt / proportions /
+          # position guess / not found) — recorded per set, idempotent
+          # within a set because the tracker is only bootstrapped there.
+          identity_notes[segment_set_id if segment_set_id is not None else 1] = (
+              player_tracker.identity_note
+          )
         if segments is None:
           practice_frame_data = segment_frame_data
     finally:
@@ -151,6 +271,21 @@ class PoseAnalyzer:
         },
         "segments": segment_reports,
     }
+    if player_bbox is not None:
+      # Honest coverage: the share of analyzed frames where the chosen
+      # player could actually be confirmed and followed.
+      telemetry["player_tracking"] = {
+          "frames_tracked": tracked_frames,
+          "frames_seen": seen_frames,
+          "coverage_ratio": (
+              round(tracked_frames / seen_frames, 3) if seen_frames else 0.0
+          ),
+      }
+      if identity_notes:
+        # How the chosen player was identified at each set's start: shirt
+        # color, body proportions, or a position guess (identical kits) —
+        # surfaced so ambiguous identity is never silent.
+        telemetry["player_tracking"]["set_identity"] = identity_notes
     if segments is None:
       telemetry.update(self._build_practice_telemetry(
           practice_frame_data, telemetry["clip_metadata"]
@@ -179,6 +314,7 @@ class PoseAnalyzer:
       report[output_key] = round(float(np.mean(values)), 1) if values else 0.0
 
     if frame_data:
+      # Highest wrist position is an impact estimate, not proof of shuttle contact.
       impact_data = min(frame_data, key=lambda metrics: metrics["wrist_y"])
       report["impact_frame"] = impact_data["frame_idx"]
       report["impact_elbow_angle"] = round(impact_data["elbow_angle"], 1)
