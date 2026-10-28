@@ -146,13 +146,10 @@ def render_player_picker(video_path):
   Some camera framings never show both players in one frame, so each person
   gets their own clearest snapshot (computed in `find_player_candidates`)
   and the radio offers every person found. Returns (player_bbox,
-  choice_label, player_appearance, player_proportions, picker_side,
-  player_embedding): the chosen player's normalized bbox, shirt-color
-  descriptor, body-proportion descriptor, and OSNet person embedding for
-  the analysis (or None for whole-frame), a short label like "Player A"
-  for display and caching, and the column rendered to the RIGHT of the
-  picker pictures — the caller renders the open-video links and the
-  annotated-video slot there.
+  choice_label, picker_side): the chosen player's normalized bbox, a short
+  label like "Player A" for display and caching, and the column rendered to
+  the RIGHT of the picker pictures — the caller renders the open-video links
+  and the annotated-video slot there.
   """
   scan = get_player_scan(video_path)
   st.subheader("Who should the coach watch?")
@@ -168,7 +165,7 @@ def render_player_picker(video_path):
           "We couldn't clearly separate the players in this video, so the "
           "coach will watch whoever is most visible in each frame."
       )
-    return None, None, None, None, picker_side, None
+    return None, None, picker_side, None, None, None
 
   options = [f"Player {person['label']}" for person in persons]
   seeds = {}
@@ -205,10 +202,12 @@ def render_player_picker(video_path):
     label = choice.split(" ", 1)[1]
     person = seeds[label]
     return (
-        person["bbox_norm"], choice, person.get("appearance"),
-        person.get("proportions"), picker_side, person.get("embedding"),
+        person["bbox_norm"], choice, picker_side,
+        person.get("appearance"),
+        person.get("proportions"),
+        person.get("embedding"),
     )
-  return None, choice, None, None, picker_side, None
+  return None, choice, picker_side, None, None, None
 
 
 _shuttle_tracker_instance = None
@@ -429,7 +428,8 @@ _ANNOTATION_ERROR = "We couldn't create the annotated video."
 
 def _run_extraction_worker(job, video_path, mode, player_bbox,
                            player_appearance, player_proportions,
-                           player_embedding, detected_rallies=None):
+                           player_embedding, detected_rallies=None,
+                           frame_stride=2):
   """Extract telemetry for one video in a background thread."""
   try:
     if mode == "Full Match":
@@ -439,13 +439,10 @@ def _run_extraction_worker(job, video_path, mode, player_bbox,
       # extraction reuses it instead of paying for another pass.
       match_result = process_full_match(
           video_path,
-          pose_analyzer=PoseAnalyzer(),
           detected_rallies=detected_rallies,
           shuttle_tracker=get_shuttle_tracker(),
           player_bbox=player_bbox,
-          player_appearance=player_appearance,
-          player_proportions=player_proportions,
-          player_embedding=player_embedding,
+          frame_stride=2,
       )
       if match_result is None:
         raise JobFailure(
@@ -458,10 +455,6 @@ def _run_extraction_worker(job, video_path, mode, player_bbox,
       result = PoseAnalyzer().analyze(
           video_path,
           annotate=False,
-          player_bbox=player_bbox,
-          player_appearance=player_appearance,
-          player_proportions=player_proportions,
-          player_embedding=player_embedding,
       )
       if result is None:
         raise JobFailure(
@@ -470,6 +463,18 @@ def _run_extraction_worker(job, video_path, mode, player_bbox,
         )
       telemetry, _ = result
       rallies = []
+      # Compute player tracking coverage from pose segment data
+      segments = telemetry.get("segments", [])
+      tracked = sum(s.get("frames_analyzed", 0) for s in segments)
+      seen = sum(
+          s.get("end_frame", 0) - s.get("start_frame", 0) + 1
+          for s in segments
+      )
+      telemetry["player_tracking"] = {
+          "frames_tracked": tracked,
+          "frames_seen": seen,
+          "coverage_ratio": round(tracked / seen, 3) if seen else 0.0,
+      }
       shuttle_tracker = get_shuttle_tracker()
       if shuttle_tracker is not None:
         job["progress"] = "Tracking the shuttle in your clip..."
@@ -485,8 +490,6 @@ def _run_extraction_worker(job, video_path, mode, player_bbox,
           video_height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
           capture.release()
           impact = telemetry.get("impact_metrics", {})
-          # Filter shuttle frames to only include frames where the chosen
-          # player was tracked (non-playing frames excluded).
           tracked_frame_indices = {fd["frame_idx"] for fd in telemetry.get("frame_data", [])}
           all_shuttle_frames = shuttle_result["ranges"][0].get("frames", [])
           filtered_shuttle_frames = [fp for fp in all_shuttle_frames if fp.get("frame_idx") in tracked_frame_indices]
@@ -551,19 +554,13 @@ def _run_chat_worker(job, backend, analysis_model, api_key, ollama_base_url,
     raise JobFailure(_CHAT_ERROR, "The coach returned an empty answer.")
 
 
-def _run_annotation_worker(job, video_path, segments, player_bbox,
-                           player_appearance, player_proportions,
-                           player_embedding):
+def _run_annotation_worker(job, video_path, segments, player_bbox):
   """Write the annotated video in a background thread."""
   try:
     result = PoseAnalyzer().analyze(
         video_path,
         segments=segments,
         annotate=True,
-        player_bbox=player_bbox,
-        player_appearance=player_appearance,
-        player_proportions=player_proportions,
-        player_embedding=player_embedding,
     )
   except Exception as error:
     raise JobFailure(_ANNOTATION_ERROR, str(error)) from error
@@ -743,9 +740,9 @@ if video_path is not None:
   (
       player_bbox,
       player_choice,
+      picker_side,
       player_appearance,
       player_proportions,
-      picker_side,
       player_embedding,
   ) = render_player_picker(video_path)
 
@@ -911,8 +908,7 @@ if video_path is not None:
             "annotation",
             extraction_key,
             lambda job: _run_annotation_worker(
-                job, video_path, segments, player_bbox, player_appearance,
-                player_proportions, player_embedding,
+                job, video_path, segments, player_bbox,
             ),
             _ANNOTATION_ERROR,
             progress="Creating your annotated video...",
@@ -974,7 +970,8 @@ if video_path is not None:
           lambda job: _run_extraction_worker(
               job, video_path, classification["mode"], player_bbox,
               player_appearance, player_proportions, player_embedding,
-              detected_rallies=None,
+              detected_rallies=picker_rallies,
+              frame_stride=2,
           ),
           _EXTRACT_ERROR,
           progress="Reviewing your video...",
