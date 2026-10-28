@@ -124,6 +124,9 @@ class PoseAnalyzer:
     # player; recreated when the set changes.
     player_tracker = None
     tracked_set_id = None
+    # Track which side the player is on (normalized center-x: 0=left, 1=right).
+    # Players switch sides at each set boundary.
+    player_side = None
     needs_relock = False
     segment_identity_note = None
     identity_notes = {}
@@ -149,6 +152,18 @@ class PoseAnalyzer:
             player_tracker is None
             or segment_set_id != tracked_set_id
         ):
+          # New set: player has switched sides. Mirror the bbox horizontally.
+          if tracked_set_id is not None and player_side is not None:
+            x, y, w, h = player_bbox
+            # Mirror horizontally: new_x = 1 - x - w
+            player_bbox = [1.0 - x - w, y, w, h]
+            # Update player_side to the new side
+            player_side = 1.0 - player_side
+          elif player_side is None:
+            # First set: determine initial side from bbox center
+            x, y, w, h = player_bbox
+            player_side = 0.0 if (x + w / 2) < 0.5 else 1.0
+          
           player_tracker = PlayerCropTracker(
               pose,
               player_bbox,
@@ -190,24 +205,47 @@ class PoseAnalyzer:
             results = SimpleNamespace(pose_landmarks=frame_landmarks)
           else:
             results = pose.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-          frame_metrics = self._extract_frame_metrics(results, pose_api)
-          if results.pose_landmarks:
-            tracked_frames += 1
+          
+          # If chosen player is not visible, skip this frame entirely
+          if results.pose_landmarks is None:
+            seen_frames += 1
+            # Still write to annotated video if requested, showing "not visible"
             if annotate:
-              drawing_utils.draw_landmarks(
+              cv2.putText(
                   frame,
-                  results.pose_landmarks,
-                  pose_api.POSE_CONNECTIONS,
-                  drawing_utils.DrawingSpec(color=(0, 255, 0), thickness=2),
-                  drawing_utils.DrawingSpec(color=(0, 0, 255), thickness=2),
+                  "Selected player not visible",
+                  (20, 35),
+                  cv2.FONT_HERSHEY_SIMPLEX,
+                  0.8,
+                  (0, 0, 255),
+                  2,
+                  cv2.LINE_AA,
               )
-            if frame_metrics:
-              if annotate:
-                self._draw_metrics(frame, frame_metrics)
-              segment_frame_data.append({
-                  "frame_idx": frame_index,
-                  **frame_metrics,
-              })
+              if writer is not None and frame_index % output_frame_step == 0:
+                if scale < 1.0:
+                  frame = cv2.resize(
+                      frame, output_size, interpolation=cv2.INTER_AREA
+                  )
+                writer.write(frame)
+            continue
+          
+          frame_metrics = self._extract_frame_metrics(results, pose_api)
+          tracked_frames += 1
+          if annotate:
+            drawing_utils.draw_landmarks(
+                frame,
+                results.pose_landmarks,
+                pose_api.POSE_CONNECTIONS,
+                drawing_utils.DrawingSpec(color=(0, 255, 0), thickness=2),
+                drawing_utils.DrawingSpec(color=(0, 0, 255), thickness=2),
+            )
+          if frame_metrics:
+            if annotate:
+              self._draw_metrics(frame, frame_metrics)
+            segment_frame_data.append({
+                "frame_idx": frame_index,
+                **frame_metrics,
+            })
           elif annotate:
             cv2.putText(
                 frame,

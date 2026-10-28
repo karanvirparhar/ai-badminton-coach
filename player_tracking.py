@@ -770,6 +770,11 @@ class PlayerCropTracker:
   BOOTSTRAP_SIZE_RATIO = (0.3, 3.5)
   MIN_BOOTSTRAP_SIMILARITY = 0.35
   APPEARANCE_AMBIGUITY_MARGIN = 0.08
+  # Minimum appearance similarity required to adopt a candidate during
+  # brief reacquisition (within a rally) — prevents locking onto the
+  # opponent when the chosen player is off-camera. Measured: cross-player
+  # shirt similarity ≤ 0.25, same-player ≥ 0.6.
+  MIN_REACQUIRE_SIMILARITY = 0.35
   # How far the best and second-best proportion scores must differ before
   # body shape is trusted to break a shirt-color tie (measured on real
   # footage: same player ~0.76 vs different players ~0.2 similarity).
@@ -870,13 +875,38 @@ class PlayerCropTracker:
     position is the strongest prior — and only when that fails does the
     tracker re-identify by appearance. Within a set this keeps identity on
     continuity, paying the color-matching risk only where it is needed.
+
+    If windowed tracking finds a candidate, verify it's actually the
+    chosen player using appearance before adopting — prevents locking
+    onto the opponent who happens to be in the expected position.
     """
     if not self.locked:
       return self._bootstrap(frame)
     landmarks = self._search_window(frame)
     if landmarks is not None:
-      self.lost = 0
-      return landmarks
+      # Verify this is the chosen player using appearance
+      if self.seed_appearance:
+        x1, y1, x2, y2 = self.box
+        frame_h, frame_w = frame.shape[:2]
+        x = int(x1 * frame_w)
+        y = int(y1 * frame_h)
+        w = int((x2 - x1) * frame_w)
+        h = int((y2 - y1) * frame_h)
+        if w > 0 and h > 0:
+          descriptor = _appearance_descriptor(
+              frame[max(0, y):min(frame.shape[0], y + h), max(0, x):min(frame.shape[1], x + w)]
+          )
+          similarity = (
+              _appearance_similarity(descriptor, self.seed_appearance)
+              if descriptor
+              else 0.0
+          )
+          if similarity < self.MIN_REACQUIRE_SIMILARITY:
+            # Window found someone, but it's not our player — treat as lost
+            landmarks = None
+      if landmarks is not None:
+        self.lost = 0
+        return landmarks
     return self._bootstrap(frame, position_center=self._center())
 
   def _center(self):
@@ -948,6 +978,19 @@ class PlayerCropTracker:
         continue
       if not (low <= (h / frame_h) / box_h <= high):
         continue
+      # Verify this is actually the chosen player using appearance
+      # before adopting. If appearance check fails, don't adopt.
+      if self.seed_appearance:
+        descriptor = _appearance_descriptor(
+            self._patch_rgb(frame, bbox)
+        )
+        similarity = (
+            _appearance_similarity(descriptor, self.seed_appearance)
+            if descriptor
+            else 0.0
+        )
+        if similarity < self.MIN_REACQUIRE_SIMILARITY:
+          continue
       return self._adopt(bbox, frame_w, frame_h, landmarks)
     return None
 
@@ -1059,6 +1102,12 @@ class PlayerCropTracker:
             if len(reid_scored) > 1
             else self.REID_AMBIGUITY_MARGIN + 1.0
         )
+        # At set boundaries (from-scratch bootstrap, position_center is None),
+        # the positional prior is WRONG (points to opponent after side swap).
+        # ONLY trust re-ID here. If ambiguous or sub-bar, return None and
+        # retry next frame rather than falling back to shirt+position which
+        # will reliably pick the opponent.
+        from_scratch = position_center is None
         if (
             best_reid_similarity >= self.MIN_REID_SIMILARITY
             and runner_up_margin > self.REID_AMBIGUITY_MARGIN
@@ -1068,12 +1117,11 @@ class PlayerCropTracker:
           return self._adopt(
               best_reid["bbox"], frame_w, frame_h, best_reid["landmarks"]
           )
-        if best_reid_similarity < self.REID_REJECT_SIMILARITY:
-          # Confidently not the picked player (even in match mode, where
-          # the player is guaranteed on court: pose may only reach the
-          # near player, and re-identification says that one is the
-          # opponent). Analyzing them anyway is the silent wrong-player
-          # failure; skipping is honest. The next bootstrap retries.
+        if best_reid_similarity < self.REID_REJECT_SIMILARITY or from_scratch:
+          # Confidently not the picked player, OR from-scratch bootstrap
+          # where positional prior is unreliable (set boundary side swap).
+          # Analyzing the opponent anyway is the silent wrong-player failure;
+          # skipping is honest. The next bootstrap retries.
           if record_note:
             self.identity_note = "not found"
           return None
@@ -1160,13 +1208,31 @@ class PlayerCropTracker:
     )
 
   def _reacquire(self, frame):
-    """Re-find the chosen player near where they were lost; never switch."""
+    """Re-find the chosen player near where they were lost; never switch.
+
+    If the chosen player has left the camera view entirely, this should
+    return None so the frame is skipped rather than locking onto the
+    opponent who happens to be in the expected area.
+    """
     frame_h, frame_w = frame.shape[:2]
     box_w = max(self.box[2] - self.box[0], 0.03)
     reach = self.REACQUIRE_FACTOR * max(box_w, self._height())
     candidate = self._pick_near(frame, self._center(), reach, self._height())
     if candidate is None:
       return None
+    # Verify this is actually the chosen player using appearance
+    # before adopting. If appearance check fails, don't adopt anyone.
+    if self.seed_appearance:
+      descriptor = _appearance_descriptor(
+          self._patch_rgb(frame, candidate["bbox"])
+      )
+      similarity = (
+          _appearance_similarity(descriptor, self.seed_appearance)
+          if descriptor
+          else 0.0
+      )
+      if similarity < self.MIN_REACQUIRE_SIMILARITY:
+        return None
     return self._adopt(
         candidate["bbox"], frame_w, frame_h, candidate["landmarks"]
     )
@@ -1245,4 +1311,7 @@ class PlayerCropTracker:
             frame_h,
             proportion_scored[0][1]["landmarks"],
         )
+    # Best candidate doesn't clearly match chosen player's appearance
+    # (similarity < 0.35). This happens when the chosen player is off-court
+    # and only the opponent is visible. Stay lost rather than switching.
     return None

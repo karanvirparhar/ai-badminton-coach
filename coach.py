@@ -750,13 +750,14 @@ visual context and describe only what is visible."""
         "image": base64.b64encode(image_bytes).decode("ascii"),
     }
 
+
   @staticmethod
   def sample_video_frames(
       video_path,
       telemetry=None,
-      event_window_seconds=1.25,
-      sample_fps=6,
-      context_frames=4,
+      event_window_seconds=0.8,
+      sample_fps=4,
+      context_frames=2,
       max_dimension=FRAME_MAX_DIMENSION,
   ):
     capture = cv2.VideoCapture(video_path)
@@ -834,9 +835,9 @@ visual context and describe only what is visible."""
   def sample_match_frames(
       video_path,
       match_telemetry,
-      prep_window_sec=0.3,
-      follow_window_sec=0.2,
-      max_frames=24,
+      prep_window_sec=0.15,
+      follow_window_sec=0.1,
+      max_frames=16,
       max_dimension=FRAME_MAX_DIMENSION,
   ):
     """Sample impact-anchored frames from each rally for the Ollama report.
@@ -881,12 +882,12 @@ visual context and describe only what is visible."""
         ):
           impact_frame = (start_frame + end_frame) // 2
 
-        # Budget priority within a rally: impact first, then preparation and
-        # follow-through, so a truncated group still shows the key moment.
+        # Budget priority within a rally: impact first, then preparation,
+        # so a truncated group still shows the key moment. Follow-through
+        # frame removed to reduce frame count per rally from 3 to 2.
         candidates = [
             int(impact_frame),
             max(start_frame, int(impact_frame) - prep_offset),
-            min(end_frame, int(impact_frame) + follow_offset),
         ]
         seen = set()
         for frame_index in candidates:

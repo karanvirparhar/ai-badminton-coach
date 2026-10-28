@@ -1,4 +1,4 @@
-# AI Badminton Coach 🏸
+# ApexBadminton - AI Badminton Coach 🏸
 
 Upload a badminton video and get coaching tips from AI! The app looks at how you move, finds the key moments in your game, and asks an AI coach (Ollama or Gemini) for advice.
 

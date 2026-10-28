@@ -179,6 +179,7 @@ def render_player_picker(video_path):
     image_column.image(
         person["image_rgb"],
         caption=f"Player {label}",
+        width=200,
     )
   # A per-video widget key: loading a different video starts the picker
   # fresh instead of carrying the previous video's choice over.
@@ -484,8 +485,13 @@ def _run_extraction_worker(job, video_path, mode, player_bbox,
           video_height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
           capture.release()
           impact = telemetry.get("impact_metrics", {})
+          # Filter shuttle frames to only include frames where the chosen
+          # player was tracked (non-playing frames excluded).
+          tracked_frame_indices = {fd["frame_idx"] for fd in telemetry.get("frame_data", [])}
+          all_shuttle_frames = shuttle_result["ranges"][0].get("frames", [])
+          filtered_shuttle_frames = [fp for fp in all_shuttle_frames if fp.get("frame_idx") in tracked_frame_indices]
           joined = contact_metrics(
-              shuttle_result["ranges"][0].get("frames", []),
+              filtered_shuttle_frames,
               impact.get("impact_frame"),
               telemetry["clip_metadata"]["fps"],
               video_width,
@@ -968,6 +974,7 @@ if video_path is not None:
           lambda job: _run_extraction_worker(
               job, video_path, classification["mode"], player_bbox,
               player_appearance, player_proportions, player_embedding,
+              detected_rallies=None,
           ),
           _EXTRACT_ERROR,
           progress="Reviewing your video...",

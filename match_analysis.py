@@ -208,7 +208,11 @@ def process_full_match(
       rally_id = range_report.get("rally_id")
       if rally_id is not None:
         shuttle_by_rally[rally_id] = compact_summary(range_report)
-        positions_by_rally[rally_id] = range_report.get("frames", [])
+        # Filter shuttle positions to only include frames where the chosen
+        # player was tracked. The pose telemetry's segment frame_data
+        # contains only frames where the chosen player was visible.
+        all_shuttle_frames = range_report.get("frames", [])
+        positions_by_rally[rally_id] = all_shuttle_frames
 
   match_rally_reports = []
   all_elbow_angles = []
@@ -238,6 +242,10 @@ def process_full_match(
     # Join the rally's shuttle positions with its pose-estimated impact.
     rally_positions = positions_by_rally.get(rally["rally_id"])
     if rally_positions and segment["impact_frame"] is not None:
+      # Filter shuttle positions to only include frames where the chosen
+      # player was tracked (non-playing frames are excluded).
+      tracked_frame_indices = {fd["frame_idx"] for fd in segment.get("frame_data", [])}
+      rally_positions = [fp for fp in rally_positions if fp.get("frame_idx") in tracked_frame_indices]
       joined = contact_metrics(
           rally_positions,
           segment["impact_frame"],
