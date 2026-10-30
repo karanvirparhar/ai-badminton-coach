@@ -3,5 +3,7 @@ mediapipe==0.10.21
 numpy>=1.26,<2.0
 opencv-python>=4.10,<5.0
 streamlit>=1.41,<2.0
+# YOLOv8-Pose: player tracking and the picker's multi-person scan.
+ultralytics>=8.0
 # Optional at runtime, required for shuttle tracking (TrackNetV3 TrackNet):
 torch>=2.0

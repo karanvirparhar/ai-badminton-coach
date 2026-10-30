@@ -27,6 +27,18 @@ import numpy as np
 COURT_LENGTH_M = 13.4
 COURT_WIDTH_M = 6.1
 
+# Every court-line coordinate the BWF court drawing produces, in court
+# metres. A correct homography maps detected line intersections onto this
+# grid — which is the discriminating score between candidate solves: any
+# invertible H round-trips its own corners exactly, but only the correct
+# correspondence snaps the whole lattice onto the real line positions.
+#   along the length (13.4 m): back boundaries 0/13.4, doubles long-service
+#   0.76 from each back line, short service 1.98 from the 6.7 net line.
+#   along the width (6.1 m): doubles sidelines 0/6.1, singles side line
+#   0.46 in, and the 3.05 centre line.
+COURT_LINE_X_M = np.array([0.0, 0.76, 4.72, 6.7, 8.68, 12.64, 13.4])
+COURT_LINE_Y_M = np.array([0.0, 0.46, 3.05, 5.64, 6.1])
+
 # Standard court corners in court space (metres), origin at bottom-left corner:
 #   (0, 0) bottom-left, (13.4, 0) bottom-right,
 #   (13.4, 6.1) top-right, (0, 6.1) top-left.
@@ -56,6 +68,8 @@ class CourtHomography:
     self.corners_pixel: Optional[np.ndarray] = None  # N×2 detected corners
     self.available = False
     self.reprojection_error_px: Optional[float] = None
+    self.line_score_m: Optional[float] = None
+    self.snap_fraction: Optional[float] = None
 
   def compute_from_corners(self, corners_pixel: np.ndarray) -> bool:
     """Solve H from detected pixel corners.
@@ -70,64 +84,112 @@ class CourtHomography:
       self.available = False
       return False
 
+    corners_pixel = _dedupe_corners(np.asarray(corners_pixel, dtype=np.float32))
+
     # Match detected corners to the standard court corners. Since we don't
-    # know which detected corner is which court corner, try all 4! = 24
-    # permutations and pick the one with the lowest reprojection error.
+    # know which detected corner is which court corner, try a bounded set of
+    # 4-corner subsets (never just the first four — lattice detectors often
+    # report the first four on one row, which yields a degenerate solve) ×
+    # all 24 permutations, and pick the lowest-reprojection-error mapping
+    # that also passes the plausibility gates below.
     best_H = None
     best_error = float("inf")
+    best_score = float("inf")
+    best_frac = 0.0
 
-    for perm in _permutations(4):
-      if len(corners_pixel) > 4:
-        # With extra points, use a subset of 4 for each permutation attempt
-        # plus RANSAC refinement via findHomography.
-        src = corners_pixel[:4].astype(np.float32) if len(corners_pixel) >= 4 else None
-        if src is None:
+    # findHomography's RANSAC is randomized; pin the generator so repeated
+    # runs pick the same candidate for the same frame.
+    cv2.setRNGSeed(0)
+    for src in _corner_subsets(corners_pixel):
+      # Indices of the solve inputs in the deduplicated corner array — the
+      # line-score must ignore them (they match court corners exactly for
+      # ANY candidate, correctly or not).
+      src_indices = [
+          int(np.argmin(np.linalg.norm(corners_pixel - p, axis=1)))
+          for p in src
+      ]
+      for perm in _permutations(4):
+        dst = COURT_CORNERS_M[list(perm)].astype(np.float32)
+        H, _ = cv2.findHomography(src, dst, cv2.RANSAC, 5.0)
+        if H is None:
           continue
-      else:
-        src = corners_pixel[:4].astype(np.float32)
-      dst = COURT_CORNERS_M[list(perm)].astype(np.float32)
+        if not _plausible_homography(H, src, corners_pixel):
+          continue
+        # Prefer the candidate that snaps the whole lattice onto the real
+        # court-line grid; round-trip error only breaks numeric ties (see
+        # _plausible_homography — the round trip alone is an identity).
+        mapped = _map_through(H, corners_pixel)
+        if mapped is None:
+          continue
+        keep = np.ones(len(corners_pixel), dtype=bool)
+        keep[src_indices] = False
+        distances = _intersection_distances(mapped[keep])
+        score = float(np.mean(np.minimum(distances, 1.5)))
+        frac = float(np.mean(distances <= 0.45))
+        error = self._reprojection_error(H, corners_pixel)
+        if error is None:
+          continue
+        # Strictly better line-snapping wins; on a tie (same snapping to
+        # float noise) the lower numeric round-trip error wins.
+        if score < best_score - 1e-6 or (
+            abs(score - best_score) <= 1e-6 and error < best_error
+        ):
+          best_score = score
+          best_error = error
+          best_H = H
+          best_frac = frac
 
-      H, mask = cv2.findHomography(src, dst, cv2.RANSAC, 5.0)
-      if H is None:
-        continue
-
-      error = self._reprojection_error(H, corners_pixel)
-      if error is not None and error < best_error:
-        best_error = error
-        best_H = H
-
-    if best_H is None or best_error > REPROJECTION_TOLERANCE_PX:
+    # A poor line score means no candidate correspondence snapped the
+    # detected lattice onto the real court grid: the mean snapping distance
+    # is too large (the candidate stretches Hall lines onto court lines) or
+    # too few detected corners sit near real grid intersections. Both
+    # reject so the probe loop can try another frame. Calibrated against
+    # real gym footage: good lattices land at ~0.3-0.75 mean with a third
+    # to four-fifths of corners near intersections, while deliberate
+    # non-court grids fail one or both.
+    if best_H is None or best_error > REPROJECTION_TOLERANCE_PX or (
+        best_score > 0.8 or best_frac < 0.35
+    ):
       self.available = False
+      self.line_score_m = None
+      self.snap_fraction = None
       return False
 
     self.H = best_H
-    self.H_inv = np.linalg.inv(best_H)
+    self.H_inv = np.linalg.pinv(best_H)
     self.corners_pixel = corners_pixel
     self.available = True
     self.reprojection_error_px = best_error
+    self.line_score_m = best_score
+    self.snap_fraction = best_frac
     return True
 
   def _reprojection_error(
       self, H: np.ndarray, corners: np.ndarray
   ) -> Optional[float]:
-    """Mean pixel reprojection error of corners through H then H_inv."""
+    """Mean pixel reprojection error of corners through H then pinv(H)."""
     if H is None:
       return None
     ones = np.ones((len(corners), 1), dtype=np.float32)
     pts_h = np.hstack([corners, ones])
     court = (H @ pts_h.T).T
-    court = court[:, :2] / court[:, 2:]
+    denom = court[:, 2:]
+    if not np.all(np.isfinite(denom)) or np.any(np.abs(denom) < 1e-6):
+      return None
+    court = court[:, :2] / denom
     back = (self._safe_inv(H) @ np.hstack([court, np.ones((len(court), 1))]).T).T
     back = back[:, :2] / back[:, 2:]
+    if not np.all(np.isfinite(back)):
+      return None
     diffs = np.linalg.norm(back - corners, axis=1)
     return float(np.mean(diffs))
 
   @staticmethod
   def _safe_inv(H: np.ndarray) -> np.ndarray:
-    try:
-      return np.linalg.inv(H)
-    except np.linalg.LinAlgError:
-      return H
+    """Least-squares inverse. Unlike ``np.linalg.inv`` this never raises on
+    a singular matrix — and the plausibility gates reject collapses before
+    the round trip can look exact."""
+    return np.linalg.pinv(H)
 
   def pixel_to_court(self, x_px: float, y_px: float) -> Optional[tuple]:
     """Project a pixel point to court (x, y) metres.
@@ -154,14 +216,220 @@ class CourtHomography:
     return float(px[0, 0]), float(px[0, 1])
 
 
+def _dedupe_corners(
+    corners: np.ndarray, tol_px: float = 8.0
+) -> np.ndarray:
+  """Merge detected corner points that are within ``tol_px`` of each other.
+
+  The lattice detectors report one point per line intersection per source
+  line, so crossings get duplicated slightly offset; duplicates poison the
+  row clustering and the subset search. Keeps one point per cluster (closest
+  to the cluster's mean).
+  """
+  if len(corners) <= 4:
+    return corners
+  keep = []
+  used = np.zeros(len(corners), dtype=bool)
+  for i in range(len(corners)):
+    if used[i]:
+      continue
+    near = np.where(
+        (np.linalg.norm(corners - corners[i], axis=1) <= tol_px) & ~used
+    )[0]
+    used[near] = True
+    keep.append(corners[near].mean(axis=0))
+  return np.array(keep, dtype=np.float32)
+
+
+def _corner_rows(corners: np.ndarray, gap_px: float = 32.0) -> list:
+  """Group corner points into horizontal rows (sorted by y, split on gaps).
+
+  Returns rows ordered by member count, each an ndarray sorted by x.
+  A real court lattice has several such rows (short-service line, long
+  service lines, baselines); line-noise rows are small and are only tried
+  as a last resort.
+  """
+  order = corners[np.argsort(corners[:, 1])]
+  rows = []
+  current = [order[0]]
+  for point in order[1:]:
+    if point[1] - current[-1][1] > gap_px:
+      rows.append(current)
+      current = [point]
+    else:
+      current.append(point)
+  rows.append(current)
+  # Largest rows first; within a row, leftmost first.
+  arrays = [
+      np.array(sorted(row, key=lambda p: p[0]), dtype=np.float32)
+      for row in rows
+  ]
+  arrays.sort(key=len, reverse=True)
+  return [r for r in arrays if len(r) >= 2]
+
+
+def _corner_subsets(corners: np.ndarray) -> list:
+  """Bounded candidate 4-corner subsets for the correspondence search.
+
+  Uses per-row extremes (leftmost / rightmost of two distinct rows): a
+  rectangle-ish quartet that solve(→outer court corners) supports at least
+  the correct lattice geometry. Two row-clusterings run — coarse (32 px
+  gaps) and fine (12 px) — because the court's far rows converge to well
+  under 30 px of pixel separation while a single detected row jitters by
+  ~10 px, so neither granularity alone segments every lattice. Duplicates
+  are skipped; the set stays bounded so bad frames remain cheap.
+  """
+  subsets = []
+  for gap_px in (32.0, 12.0):
+    rows = _corner_rows(corners, gap_px=gap_px)
+    if len(rows) < 2:
+      continue
+    pairs = [(rows[0], rows[-1])]
+    if len(rows) >= 3:
+      pairs.append((rows[1], rows[-1]))
+      pairs.append((rows[0], rows[1]))
+    for a, b in pairs:
+      candidate = np.array(
+          [a[0], a[-1], b[0], b[-1]], dtype=np.float32
+      )
+      if not any(np.allclose(candidate, s, atol=1.0) for s in subsets):
+        subsets.append(candidate)
+  if len(corners) == 4 and not subsets:
+    subsets.append(corners.astype(np.float32))
+  # Global extremes as a diversity fallback (min/max on x and y), deduped —
+  # the same corner can be both min-x and min-y, which repeats a point and
+  # makes the solve singular.
+  indices = {
+      int(np.argmin(corners[:, 0])),
+      int(np.argmax(corners[:, 0])),
+      int(np.argmin(corners[:, 1])),
+      int(np.argmax(corners[:, 1])),
+  }
+  while len(indices) < 4:
+    lengths = np.linalg.norm(
+        corners[:, None] - corners[None, list(indices)], axis=-1
+    ).min(axis=1)
+    lengths[list(indices) if indices else []] = -1
+    indices.add(int(np.argmax(lengths)))
+  extreme = corners[sorted(indices)].astype(np.float32)
+  first_four = corners[:4].astype(np.float32)
+  if not any(np.allclose(first_four, s, atol=1.0) for s in subsets):
+    subsets.append(first_four)
+  if not any(np.allclose(extreme, s, atol=1.0) for s in subsets):
+    subsets.append(extreme)
+  return subsets
+
+
+def _plausible_homography(
+    H: np.ndarray, src: np.ndarray, corners: np.ndarray
+) -> bool:
+  """Reject degenerate correspondences BEFORE the round-trip check.
+
+  The pixel round trip is an algebraic identity for any invertible H
+  (x → Hx → pinv(H)·Hx = x), so it discriminates nothing on its own; the
+  geometric gates here are what stand between a collapse and validation:
+  - the four solver inputs must map to mutually-distant court points
+    (a collapse/non-invertible solve puts them together);
+  - a noise-tolerant fraction of the detected corners must map to finite,
+    bounded court positions that spread plausibly over the court plane
+    (line detectors report hall structure alongside the court; individual
+    garbage points must not veto an otherwise correct solve).
+  """
+  ones = np.ones((len(corners), 1), dtype=np.float64)
+  pts = np.hstack([corners.astype(np.float64), ones])
+  court = (H.astype(np.float64) @ pts.T).T
+  denom = court[:, 2:]
+  if not np.all(np.isfinite(court)) or np.any(np.abs(denom) < 1e-6):
+    return False
+  court = court[:, :2] / denom
+  finite = np.all(np.isfinite(court), axis=1)
+
+  src_pts = np.hstack([np.asarray(src, dtype=np.float64), np.ones((len(src), 1))])
+  src_court = (H.astype(np.float64) @ src_pts.T).T
+  src_denom = src_court[:, 2:]
+  if not np.all(np.isfinite(src_court)) or np.any(np.abs(src_denom) < 1e-6):
+    return False
+  src_court = src_court[:, :2] / src_denom
+  src_distances = np.linalg.norm(
+      src_court[:, None] - src_court[None, :], axis=-1
+  )
+  # Exclude the zero self-distance diagonal: a min including i==j is
+  # always 0 and would reject every candidate.
+  if src_distances.size > 1:
+    np.fill_diagonal(src_distances, np.inf)
+    if float(src_distances.min()) < 1.0:
+      return False
+
+  inside = finite & (np.abs(court[:, 0]) <= 20.0) & (np.abs(court[:, 1]) <= 20.0)
+  if int(inside.sum()) < max(4, int(0.5 * len(corners))):
+    return False
+  sane = court[inside]
+  x_span = float(sane[:, 0].max() - sane[:, 0].min())
+  y_span = float(sane[:, 1].max() - sane[:, 1].min())
+  return bool(x_span >= 4.0 and y_span >= 2.0)
+
+
+def _map_through(
+    H: np.ndarray, corners: np.ndarray
+) -> Optional[np.ndarray]:
+  """Project pixel corners to court space; None when not numerically sane."""
+  ones = np.ones((len(corners), 1), dtype=np.float64)
+  court = (H.astype(np.float64) @ np.hstack([corners.astype(np.float64), ones]).T).T
+  denom = court[:, 2:]
+  if not np.all(np.isfinite(court)) or np.any(np.abs(denom) < 1e-6):
+    return None
+  return court[:, :2] / denom
+
+
+def _intersection_distances(court: np.ndarray) -> np.ndarray:
+  """Per-point distance to the nearest BWF grid INTERSECTION.
+
+  Both axes count at once (hypot): a point far along a court line is NOT
+  on the lattice, while a per-axis minimum would let whole stretched rows
+  off the line grid count as snapping. The four solve inputs of a
+  candidate map onto court corners exactly by construction (any four-point
+  solve does), so callers must loop in only the NON-solve points — else
+  their exact zeros mask garbage among the rest.
+  """
+  if len(court) == 0:
+    return np.empty(0, dtype=np.float64)
+  rest = np.asarray(court, dtype=np.float64)
+  dx = np.full(len(rest), np.inf)
+  dy = np.full(len(rest), np.inf)
+  for line_x in COURT_LINE_X_M:
+    dx = np.minimum(dx, np.abs(rest[:, 0] - line_x))
+  for line_y in COURT_LINE_Y_M:
+    dy = np.minimum(dy, np.abs(rest[:, 1] - line_y))
+  return np.hypot(dx, dy)
+
+
+def _court_line_score(court: np.ndarray) -> float:
+  """Mean intersection-snapping distance (capped per point at 1.5 m)."""
+  if len(court) == 0:
+    return float("inf")
+  return float(np.mean(np.minimum(_intersection_distances(court), 1.5)))
+
+
 def _permutations(n: int):
-  """Yield all permutations of range(n) as tuples."""
+  """Yield all true permutations of range(n) as tuples (no repeats)."""
   if n == 0:
     yield ()
   else:
     for i in range(n):
-      for rest in _permutations(n - 1):
+      rest_items = [j for j in range(n) if j != i]
+      for rest in _permutations_rest(rest_items):
         yield (i,) + rest
+
+
+def _permutations_rest(items: list):
+  """Permutations of an explicit pool of items."""
+  if len(items) <= 1:
+    yield tuple(items)
+    return
+  for k, item in enumerate(items):
+    remaining = items[:k] + items[k + 1:]
+    for rest in _permutations_rest(remaining):
+      yield (item,) + rest
 
 
 def detect_court_corners(frame: np.ndarray) -> np.ndarray:
@@ -274,12 +542,18 @@ def build_homography_for_video(
     video_path: str,
     corner_model_path: Optional[str] = None,
     max_probe_frames: int = 30,
+    frame_bounds: Optional[tuple] = None,
 ) -> CourtHomography:
   """Scan the video for the first frame with detectable court corners.
 
   Probes up to ``max_probe_frames`` evenly spaced frames, detects corners
   on each, and returns the first ``CourtHomography`` that validates. Returns
   an unavailable homography when no frame yields valid corners.
+
+  ``frame_bounds`` is the ``(start_frame, end_frame)`` match window from the
+  cleanup step: probing stays inside it, so warm-up frames (players off
+  court, the camera still settling) never define the court mapping. None
+  probes the whole video.
 
   This runs once per video; the homography is then reused for all tracking.
   """
@@ -293,8 +567,13 @@ def build_homography_for_video(
     cap.release()
     return CourtHomography()
 
+  first, last = 0, total - 1
+  if frame_bounds:
+    first = max(0, min(int(frame_bounds[0]), last))
+    last = min(max(first, int(frame_bounds[1])), total - 1)
+
   probe_indices = sorted(
-      set(int(round(o)) for o in np.linspace(0, total - 1, max_probe_frames))
+      set(int(round(o)) for o in np.linspace(first, last, max_probe_frames))
   )
 
   homography = CourtHomography()

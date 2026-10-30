@@ -11,6 +11,8 @@ see DESIGN.md.
 
 import math
 import os
+import queue
+import threading
 
 import cv2
 import numpy as np
@@ -92,13 +94,18 @@ class ShuttleTracker:
     self._model = model
     return model
 
-  def track(self, video_path, segments=None):
+  def track(self, video_path, segments=None, frame_bounds=None):
     """Track the shuttle over prioritized frame ranges of ``video_path``.
 
     Args:
       video_path (str): Path to the source video.
       segments (List[Dict] | None): Ranges with "start_frame"/"end_frame"
         (and optional "rally_id"). None tracks the whole video as one range.
+      frame_bounds (tuple | None): The cleanup step's ``(start_frame,
+        end_frame)`` match window. It bounds only the static-background
+        estimate (the sampled median then describes the court during play,
+        not warm-up or post-match footage); the tracked ranges come from
+        ``segments`` and are already clipped to the window by the caller.
 
     Returns:
       (Dict | None): {"ranges": [{"rally_id", "start_frame", "end_frame",
@@ -133,7 +140,7 @@ class ShuttleTracker:
 
     # One static-background estimate per video, shared by every tracked
     # range; a per-range estimate would dominate the analysis time.
-    background = self._video_background(video_path)
+    background = self._video_background(video_path, frame_bounds)
     if self._bg_mode == "concat" and background is None:
       return None
 
@@ -163,74 +170,157 @@ class ShuttleTracker:
       return None
     return {"ranges": range_reports}
 
-  def _video_background(self, video_path):
+  def _video_background(self, video_path, frame_bounds=None):
     """Static-background estimate for a video, computed once per tracker.
 
-    Cached by path and modification time so re-analyzing the same video,
-    or tracking several of its rallies, estimates the background once.
+    Cached by path, modification time, and match window so re-analyzing the
+    same video, tracking several of its rallies, or adjusting the cleanup
+    boundaries each estimates the background at most once.
     """
     if self._bg_mode != "concat":
       return None
+    bounds = (
+        (int(frame_bounds[0]), int(frame_bounds[1]))
+        if frame_bounds
+        else None
+    )
     try:
-      key = (os.path.abspath(video_path), os.path.getmtime(video_path))
+      key = (os.path.abspath(video_path), os.path.getmtime(video_path), bounds)
     except OSError:
-      key = (video_path, None)
+      key = (video_path, None, bounds)
     if key not in self._background_cache:
-      self._background_cache[key] = _median_background(video_path)
+      self._background_cache[key] = _median_background(
+          video_path, frame_bounds=bounds
+      )
     return self._background_cache[key]
 
-  def _track_range(self, video_path, model, start_frame, end_frame, scale_x, scale_y, background):
+  def _track_range(
+      self, video_path, model, start_frame, end_frame, scale_x, scale_y,
+      background,
+  ):
     """Track one contiguous range with non-overlapping sliding windows.
 
-    Reads the range once, uses the shared static-background estimate the
-    checkpoint expects (``concat`` mode), and decodes one heatmap per frame.
-    The range is padded at the tail with its last frame so every window is
-    a full-length sequence, mirroring upstream padding.
+    The range decodes in a producer thread (seeked once, then sequential
+    reads), each frame preprocessed straight to the model-input geometry —
+    nothing holds full-resolution frames anymore, so a long rally costs
+    tens of megabytes instead of gigabytes — and window batches are queued
+    for inference. The decode pass (ffmpeg calls release the GIL) overlaps
+    the MPS inference on the consumer side instead of bounding the whole
+    range first. Uses the shared static-background estimate the checkpoint
+    expects (``concat`` mode). The range is padded at the tail with its
+    last frame so every window is a full-length sequence, mirroring
+    upstream padding.
     """
-    capture = cv2.VideoCapture(video_path)
-    if not capture.isOpened():
-      capture.release()
-      return []
-
-    raw_frames = []
-    capture.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
-    for _ in range(start_frame, end_frame + 1):
-      read_ok, frame = capture.read()
-      if not read_ok:
-        break
-      raw_frames.append(frame)
-    capture.release()
-    if not raw_frames:
-      return []
-
     seq_len = self._seq_len
-    padded = raw_frames + [raw_frames[-1]] * (-len(raw_frames) % seq_len)
-    windows = [
-        padded[i : i + seq_len] for i in range(0, len(padded), seq_len)
-    ]
+    total_range = end_frame - start_frame + 1
+    if total_range <= 0:
+      return []
+    window_count = (total_range + seq_len - 1) // seq_len
+
+    window_queue = queue.Queue(maxsize=self.batch_size)
+    decode_dead = threading.Event()
+
+    def _produce():
+      """Sequentially decode + preprocess, enqueue (index, window)."""
+      capture = None
+      try:
+        capture = cv2.VideoCapture(video_path)
+        if not capture.isOpened():
+          decode_dead.set()
+          return
+        capture.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
+        last_rgb = None
+        decoded_any = False
+        reads_done = 0
+        truncating = False
+        for window_index in range(window_count):
+          window = []
+          real_in_window = 0
+          while len(window) < seq_len:
+            if reads_done < total_range:
+              read_ok, frame = capture.read()
+              reads_done += 1
+              if read_ok:
+                rgb = cv2.cvtColor(
+                    cv2.resize(frame, (INPUT_WIDTH, INPUT_HEIGHT)),
+                    cv2.COLOR_BGR2RGB,
+                )
+                last_rgb = rgb
+                decoded_any = True
+                real_in_window += 1
+              else:
+                # Corrupt/truncated footage: like the old whole-range pass,
+                # pad everything from the last decoded frame and stop
+                # reading.
+                truncating = True
+            window.append(last_rgb)
+          if not decoded_any:
+            decode_dead.set()
+            return
+          if truncating and real_in_window == 0:
+            # The old whole-range pass truncates the sequence first, so a
+            # window whose every frame is padding never existed there.
+            decode_dead.set()
+            return
+          window_queue.put((window_index, window))
+          if truncating:
+            break
+      finally:
+        if capture is not None:
+          capture.release()
+        window_queue.put(None)
+
+    producer = threading.Thread(
+        target=_produce, daemon=True, name="coach-shuttle-decode"
+    )
+    producer.start()
 
     frames_out = []
+
+    def _infer(windows):
+      tensors = []
+      for window in windows:
+        channels = [
+            np.moveaxis(frame, -1, 0).astype(np.float32) for frame in window
+        ]
+        if background is not None:
+          channels.insert(0, background.astype(np.float32))
+        stacked = np.concatenate(channels, axis=0) / 255.0
+        tensors.append(torch.from_numpy(stacked).unsqueeze(0).float())
+      batch = torch.cat(tensors, dim=0).to(self.device)
+      heatmaps = model(batch).cpu().numpy()  # (B, seq_len, 288, 512)
+      for window_index, window in enumerate(windows):
+        base = start_frame + window_index * seq_len
+        for f in range(heatmaps.shape[1]):
+          frame_index = base + f
+          if frame_index > end_frame:
+            break
+          x, y, visibility = _decode_heatmap(
+              heatmaps[window_index, f], scale_x, scale_y
+          )
+          frames_out.append({
+              "frame_idx": frame_index,
+              "x": x,
+              "y": y,
+              "visibility": visibility,
+          })
+
     with torch.no_grad():
-      for chunk_start in range(0, len(windows), self.batch_size):
-        chunk = windows[chunk_start : chunk_start + self.batch_size]
-        tensors = [_window_to_tensor(window, background) for window in chunk]
-        batch = torch.cat(tensors, dim=0).to(self.device)
-        heatmaps = model(batch).cpu().numpy()  # (B, seq_len, 288, 512)
-        for window_index, _ in enumerate(chunk):
-          base = start_frame + (chunk_start + window_index) * seq_len
-          for f in range(heatmaps.shape[1]):
-            frame_index = base + f
-            if frame_index > end_frame:
-              break
-            x, y, visibility = _decode_heatmap(
-                heatmaps[window_index, f], scale_x, scale_y
-            )
-            frames_out.append({
-                "frame_idx": frame_index,
-                "x": x,
-                "y": y,
-                "visibility": visibility,
-            })
+      batch_windows = []
+      while True:
+        item = window_queue.get()
+        if item is None:
+          break
+        _, window = item
+        batch_windows.append(window)
+        if len(batch_windows) >= self.batch_size:
+          _infer(batch_windows)
+          batch_windows = []
+      if batch_windows:
+        _infer(batch_windows)
+    producer.join()
+    if decode_dead.is_set() and not frames_out:
+      return []
     return frames_out
 
 
@@ -290,7 +380,11 @@ def _budget_ranges(segments, total_frames, max_tracked_frames):
   return chosen
 
 
-def _median_background(video_path, sample_frames=DEFAULT_MEDIAN_SAMPLE_FRAMES):
+def _median_background(
+    video_path,
+    sample_frames=DEFAULT_MEDIAN_SAMPLE_FRAMES,
+    frame_bounds=None,
+):
   """Estimate the static background (RGB, input geometry) from sampled frames.
 
   Streams through the video once with grab()/retrieve() instead of seeking:
@@ -300,6 +394,11 @@ def _median_background(video_path, sample_frames=DEFAULT_MEDIAN_SAMPLE_FRAMES):
   ``sample_frames * 24`` frames so very long matches never pay a full-video
   decode. Frames are resized to the model input geometry before the median,
   bounding memory (the model consumes the median at this resolution anyway).
+
+  ``frame_bounds`` is the cleanup step's ``(start_frame, end_frame)`` match
+  window: sampling stays inside it, so the median describes the court during
+  play rather than warm-up or post-match footage. None samples from the
+  start of the video as before.
   """
   capture = cv2.VideoCapture(video_path)
   if not capture.isOpened():
@@ -310,12 +409,18 @@ def _median_background(video_path, sample_frames=DEFAULT_MEDIAN_SAMPLE_FRAMES):
     capture.release()
     return None
 
-  scan_frames = min(total, sample_frames * 24)
+  first, last = 0, total - 1
+  if frame_bounds:
+    first = max(0, min(int(frame_bounds[0]), last))
+    last = min(max(first, int(frame_bounds[1])), total - 1)
+
+  scan_frames = min(last - first + 1, sample_frames * 24)
   stride = max(1, scan_frames // sample_frames)
   wanted = set(range(0, scan_frames, stride))
 
   samples = []
-  frame_index = 0
+  frame_index = 0  # offset within the window
+  capture.set(cv2.CAP_PROP_POS_FRAMES, first)
   while frame_index < scan_frames:
     if not capture.grab():
       break

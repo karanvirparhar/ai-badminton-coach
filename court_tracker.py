@@ -6,6 +6,12 @@ decide which detection is the chosen player; on every subsequent frame,
 appearance verification prevents adopting the opponent when players cross
 paths or occlude each other. Frames where identity is unclear are skipped
 honestly — never analyzed as someone else.
+
+Both players are labelled by the separate `DualIdentityLabeler`
+(player_tracking) when one is supplied to `update()` — the same
+detections flow to it, so no extra YOLO pass is paid and the annotated
+video can draw identity-verified Player A / Player B boxes that survive
+court-end swaps.
 """
 
 from collections import deque
@@ -17,6 +23,7 @@ import numpy as np
 
 from court_homography import CourtHomography, project_ankles_to_court
 from player_tracking import (
+    DualIdentityLabeler,
     _appearance_descriptor,
     _appearance_similarity,
     _proportion_descriptor,
@@ -120,10 +127,12 @@ class CourtSpaceTracker:
       self,
       frame: np.ndarray,
       homography: CourtHomography,
-  ) -> list:
-    """Process one frame and return the chosen player's track (or empty list).
+      labeler: Optional["DualIdentityLabeler"] = None,
+  ) -> dict:
+    """Process one frame; return the chosen player's track plus labels.
 
-    Returns a list with one dict for the chosen player, or [] if the chosen
+    Returns ``{"chosen": [...], "labels": ...}``:
+    ``chosen`` is the list [chosen-player dict] or [] when the chosen
     player could not be confirmed this frame:
       {
         "track_id": int,
@@ -135,9 +144,21 @@ class CourtSpaceTracker:
         "keypoint_conf": [...],
         "active": bool,
       }
+    ``labels`` is None without a labeler, else the DualIdentityLabeler's
+    per-label map for BOTH detected players this frame ({} when nobody
+    was detected):
+      {"A": {"bbox_px": [...], "keypoints_px": [...], "conf": 0.9,
+             "verified": True}, "B": {...}}
     """
     # Run YOLOv8-Pose + ByteTrack
     players = self.yolo_tracker.track(frame)
+
+    labelled = None
+    if labeler is not None and labeler.functional:
+      # Identity labels for BOTH players, from the picker's two snapshots.
+      # Called even when ByteTrack returned nothing: the labeler's
+      # continuity clock must age through detection gaps.
+      labelled = labeler.observe(players, frame)
 
     if not players:
       # No detections at all — mark the chosen player's track lost.
@@ -147,7 +168,7 @@ class CourtSpaceTracker:
           del self.tracks[self.chosen_track_id]
           self.chosen_track_id = None
           self.bootstrapped = False  # Allow re-bootstrap next frame
-      return []
+      return {"chosen": [], "labels": labelled}
 
     # Build detections: project to court space if homography available,
     # otherwise use bbox centre in pixel space.
@@ -177,7 +198,7 @@ class CourtSpaceTracker:
       self._bootstrap(detections, frame)
       if self.chosen_track_id is None:
         # Chosen player not found — skip honestly.
-        return []
+        return {"chosen": [], "labels": labelled}
       # Bootstrap succeeded; fall through to normal tracking below.
 
     # Match detections to the chosen player's track only.
@@ -193,7 +214,7 @@ class CourtSpaceTracker:
           del self.tracks[self.chosen_track_id]
           self.chosen_track_id = None
           self.bootstrapped = False  # Allow re-bootstrap next frame
-      return []
+      return {"chosen": [], "labels": labelled}
 
     # Update the chosen player's track.
     track = self.tracks[self.chosen_track_id]
@@ -203,16 +224,19 @@ class CourtSpaceTracker:
     # Clean up any stray tracks (shouldn't happen normally).
     self.tracks = {tid: t for tid, t in self.tracks.items() if t.active}
 
-    return [{
-        "track_id": self.chosen_track_id,
-        "court_pos": track.get_smoothed_position() if homography.available else None,
-        "raw_pos": track.last_pos,
-        "bbox_px": detection["bbox_px"],
-        "conf": detection["conf"],
-        "keypoints_px": detection["keypoints_px"],
-        "keypoint_conf": detection["keypoint_conf"],
-        "active": track.active,
-    }]
+    return {
+        "chosen": [{
+            "track_id": self.chosen_track_id,
+            "court_pos": track.get_smoothed_position() if homography.available else None,
+            "raw_pos": track.last_pos,
+            "bbox_px": detection["bbox_px"],
+            "conf": detection["conf"],
+            "keypoints_px": detection["keypoints_px"],
+            "keypoint_conf": detection["keypoint_conf"],
+            "active": track.active,
+        }],
+        "labels": labelled,
+    }
 
   def _appearance_matches(self, detection: dict, frame: np.ndarray) -> bool:
     """Check whether a detection matches the chosen player's appearance.

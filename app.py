@@ -18,10 +18,15 @@ import cv2
 import streamlit as st
 
 from coach import CoachConsultation
-from match_analysis import process_full_match, segment_match_rallies
+from match_analysis import (
+    annotate_match_video,
+    process_full_match,
+    segment_match_rallies,
+)
 from player_tracking import extend_scan_with_serve_moments, find_player_candidates
 from pose_analysis import PoseAnalyzer
 from shuttle_tracking import ShuttleTracker, compact_summary, contact_metrics
+from video_cleanup import clip_rallies_to_window, format_clock
 
 
 def choose_local_video():
@@ -80,6 +85,8 @@ def detect_video_mode(video_path):
   return {
       "mode": "Full Match" if duration_sec >= 180 else "Practice / Drill",
       "duration_sec": duration_sec,
+      "fps": fps,
+      "total_frames": total_frames,
   }
 
 
@@ -108,9 +115,16 @@ def video_signature(video_path):
   return (str(Path(video_path).resolve()), stat.st_size, stat.st_mtime_ns)
 
 
-def get_player_scan(video_path):
-  """Scan the video for player choices, cached per video file."""
-  signature = video_signature(video_path)
+def get_player_scan(video_path, frame_bounds=None):
+  """Scan the analyzed footage for player choices, cached per video + window.
+
+  ``frame_bounds`` is the cleanup step's match window: the identification
+  samples frames from the actual match only. It is part of the cache key,
+  so adjusting the boundaries re-scans; and because new portraits mean the
+  old "Player A" choice may point at a different person, the picker's radio
+  resets when the window changes instead of silently re-pointing.
+  """
+  signature = video_signature(video_path) + (frame_bounds,)
   cached = st.session_state.get("_player_scan")
   if (
       st.session_state.get("_player_scan_signature") == signature
@@ -120,28 +134,164 @@ def get_player_scan(video_path):
       and "persons" in cached
   ):
     return cached
-  with st.spinner("Looking for the players in your video..."):
-    scan = find_player_candidates(video_path)
+  previous = st.session_state.get("_player_scan_signature")
+  if previous is not None and previous != signature:
+    # The portraits are about to change; a kept radio choice could silently
+    # select a different person under the same "Player A" label.
+    st.session_state.pop(
+        f"_player_choice_{Path(video_path).stat().st_mtime_ns}", None
+    )
+  with st.spinner(
+      "Looking for the players in your match footage..."
+      if frame_bounds
+      else "Looking for the players in your video..."
+  ):
+    scan = find_player_candidates(video_path, frame_bounds=frame_bounds)
   st.session_state["_player_scan"] = scan
   st.session_state["_player_scan_signature"] = signature
   return scan
 
 
-@st.cache_data(show_spinner="Segmenting your match's rallies...")
-def get_match_rallies(path, size, mtime_ns):
-  """Segment a full match into rallies, cached across sessions.
+@st.cache_data(show_spinner=False)
+def match_window_preview(path, mtime_ns, frame_idx):
+  """Decode one frame for the boundary previews.
 
-  Rally starts are needed by the PICKER (serve moments — where a second
-  player surfaces — are a rally's opening frames), so the segmentation runs
-  before any analysis; caching on the video's signature makes it one pass
-  per file ever, and the extraction reuses the result instead of paying for
-  it again.
+  A seeked single-frame read costs a few tens of milliseconds, and the
+  cache keeps every handle move at exactly that cost — the boundary UI
+  regenerates the pictures on each rerun as the handles move. Keyed by
+  the file's mtime so an updated recording invalidates the old frames.
   """
-  return segment_match_rallies(path)
+  capture = cv2.VideoCapture(path)
+  try:
+    capture.set(cv2.CAP_PROP_POS_FRAMES, int(frame_idx))
+    ok, frame = capture.read()
+    if not ok or frame is None:
+      return None
+    height, width = frame.shape[:2]
+    frame = cv2.resize(frame, (720, max(1, int(height * 720 / max(width, 1)))))
+    return cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+  finally:
+    capture.release()
 
 
-def render_player_picker(video_path):
+def render_match_window_control(video_path, fps, total_frames):
+  """Pick where the match starts and ends, confirmed against frame previews.
+
+  The motion scan cannot honestly separate warm-up from a match (short
+  bursts of practice look exactly like rally cadence), so there is no
+  auto-trim to trust: the student drags both boundaries and checks the
+  pictures, which update as the handles move. The handles start on the
+  full recording — the confirmed window then keys the background read
+  (rallies inside it) and bounds every later stage. Returns the window
+  dict to analyze, or None when the student chose the full video.
+  """
+  if total_frames <= 0:
+    return None  # A degenerate header; mode detection falls back to clips.
+  duration_sec = total_frames / fps
+
+  st.caption(
+      "Drag both handles to where the match starts and ends, and check the "
+      "two pictures: the rally read, the player identification, and every "
+      "later stage process exactly this range. The handles start on the "
+      "full recording — trim the warm-up and the post-match footage, and "
+      "the read only decodes what remains. Timestamps stay on the original "
+      "video timeline."
+  )
+
+  mtime_key = Path(video_path).stat().st_mtime_ns
+  full_video = st.checkbox(
+      "Analyze the full video instead (skip trimming)",
+      key=f"_window_full_{mtime_key}",
+  )
+  if full_video:
+    return None
+
+  max_sec = max(0, int(duration_sec))
+  # Seed the handles on the full recording once; afterwards Streamlit
+  # keeps the student's own values in session state across reruns.
+  range_key = f"_window_range_{mtime_key}"
+  if range_key not in st.session_state:
+    st.session_state[range_key] = (0, max_sec)
+  start_sec, end_sec = st.slider(
+      "Match footage",
+      min_value=0,
+      max_value=max_sec,
+      step=1,
+      format="%d s",
+      key=range_key,
+  )
+  start_frame = min(int(start_sec * fps), total_frames - 1)
+  end_frame = min(int(end_sec * fps), total_frames - 1)
+
+  def boundary_picture(label_name, frame_idx):
+    picture = match_window_preview(str(video_path), mtime_key, frame_idx)
+    label = f"{label_name} {format_clock(frame_idx / fps)}"
+    if picture is None:
+      st.caption(label + " — frame preview unavailable.")
+    else:
+      st.image(picture, caption=label, width="stretch")
+
+  boundary_start, boundary_end = st.columns(2, gap="small")
+  with boundary_start:
+    boundary_picture("Match starts at", start_frame)
+  with boundary_end:
+    boundary_picture("Match ends at", end_frame)
+  st.caption(
+      f"Skipping about {int(start_frame / fps)} s of leading footage and "
+      f"{int((total_frames - 1 - end_frame) / fps)} s of trailing footage."
+  )
+
+  return {
+      "start_frame": start_frame,
+      "end_frame": end_frame,
+      "confidence": "manual",
+      "cadence_rallies": 0,
+      "trimmed_start_sec": round(start_frame / fps, 1),
+      "trimmed_end_sec": round((total_frames - 1 - end_frame) / fps, 1),
+  }
+
+
+def _picker_portrait(person, canvas_w=220, canvas_h=295):
+  """One shared canvas for the picker pictures.
+
+  Each person's snapshot is a bbox crop with context padding, so crops
+  carry arbitrary aspect ratios — and st.image scales height by the
+  aspect, which made the pictures unequal sizes. Letterbox each crop
+  onto the same canvas: the whole person stays visible without
+  distorting the crop, and every portrait renders the same size.
+  """
+  portrait = person["image_rgb"]
+  height, width = portrait.shape[:2]
+  scale = min(canvas_w / width, canvas_h / height)
+  resized = cv2.resize(
+      portrait,
+      (max(1, int(width * scale)), max(1, int(height * scale))),
+  )
+  portrait_h, portrait_w = resized.shape[:2]
+  top = (canvas_h - portrait_h) // 2
+  left = (canvas_w - portrait_w) // 2
+  return cv2.copyMakeBorder(
+      resized,
+      top,
+      canvas_h - portrait_h - top,
+      left,
+      canvas_w - portrait_w - left,
+      cv2.BORDER_CONSTANT,
+      value=40,
+  )
+
+
+def render_player_picker(video_path, scan):
   """Let the user pick which detected player to analyze before analysis.
+
+  Renders the scan the flow just computed — the window read's result
+  (Full Match: keyed by the confirmed window in the job store) or the
+  inline practice scan (session-cached in `get_player_scan`), so every
+  rerun (choice...) serves it instantly. This function must NOT call
+  `get_player_scan` itself: it used to re-request the scan without the
+  match window, a guaranteed cache miss, so the whole scan ran TWICE on
+  every rerun and every picker interaction surfaced a second "looking
+  for the players" spinner.
 
   Some camera framings never show both players in one frame, so each person
   gets their own clearest snapshot (computed in `find_player_candidates`)
@@ -151,7 +301,6 @@ def render_player_picker(video_path):
   the RIGHT of the picker pictures — the caller renders the open-video links
   and the annotated-video slot there.
   """
-  scan = get_player_scan(video_path)
   st.subheader("Who should the coach watch?")
   # The picker pictures on the left; the player choice — and, rendered
   # later in the script, the open-video links — gather in a column to
@@ -174,9 +323,9 @@ def render_player_picker(video_path):
     label = person["label"]
     seeds[label] = person
     image_column.image(
-        person["image_rgb"],
+        _picker_portrait(person),
         caption=f"Player {label}",
-        width=200,
+        width=220,
     )
   # A per-video widget key: loading a different video starts the picker
   # fresh instead of carrying the previous video's choice over.
@@ -267,6 +416,7 @@ def _get_job_store():
       "report": {},
       "chat": {},
       "annotation": {},
+      "prepare": {},
   }
 
 
@@ -415,6 +565,10 @@ _EXTRACT_ERROR = (
     "We couldn't finish extracting your video data. Check your video, "
     "then try again."
 )
+_PREPARE_ERROR = (
+    "We couldn't read the match out of your video. Check the video, then "
+    "try again."
+)
 _REPORT_ERROR = (
     "We couldn't finish the coaching report. Check your coaching "
     "connection, then try again."
@@ -426,31 +580,59 @@ _CHAT_ERROR = (
 _ANNOTATION_ERROR = "We couldn't create the annotated video."
 
 
-def _run_extraction_worker(job, video_path, mode, player_bbox,
-                           player_appearance, player_proportions,
-                           player_embedding, detected_rallies=None,
-                           frame_stride=2):
-  """Extract telemetry for one video in a background thread."""
+def _run_extraction_worker(job, video_path, mode, player_record,
+                           opponent_record, detected_rallies=None,
+                           frame_stride=2, frame_bounds=None):
+  """Extract telemetry for one video in a background thread.
+
+  ``player_record`` is the picker snapshot of the player to follow; the
+  chosen player's seeds (bbox, shirt, proportions, OSNet embedding) come
+  from it. ``opponent_record`` is the second snapshot — both seed the
+  DualIdentityLabeler, so the Player A / Player B identity recorded for
+  the annotation pass matches the people the student saw and picked.
+
+  ``frame_bounds`` is the cleanup step's match window: with it the rally
+  segmentation results, court-homography probes, and shuttle background
+  estimation all stay inside the actual match; without it (practice mode,
+  or the student's choice to skip trimming) the analysis covers the whole
+  video as before.
+  """
+  chosen_player = player_record or {}
+  player_bbox = chosen_player.get("bbox_norm")
+  player_appearance = chosen_player.get("appearance")
+  player_proportions = chosen_player.get("proportions")
+  player_embedding = chosen_player.get("embedding")
   try:
     if mode == "Full Match":
       job["progress"] = "Looking at your rallies and movement..."
-      # `detected_rallies` comes from the picker's cross-session cached
-      # segmentation (it needed the rally starts for the serve scan) — the
-      # extraction reuses it instead of paying for another pass.
+      # `detected_rallies` comes from the window read: the segmentation
+      # that ran inside the confirmed window (the picker's serve
+      # extension rode the same job) — the extraction reuses it instead
+      # of paying for another pass. They are already clipped to the
+      # window.
       match_result = process_full_match(
           video_path,
           detected_rallies=detected_rallies,
           shuttle_tracker=get_shuttle_tracker(),
           player_bbox=player_bbox,
+          player_appearance=player_appearance,
+          player_proportions=player_proportions,
+          player_embedding=player_embedding,
+          player_record=player_record,
+          opponent_record=opponent_record,
           frame_stride=2,
+          frame_bounds=frame_bounds,
       )
       if match_result is None:
         raise JobFailure(
             "We couldn't find clear rally activity. Try a video with the "
             "court and players in view." + _picker_hint(player_bbox)
         )
-      telemetry, _, rallies = match_result
+      # `player_frames` is the recorded identity map the annotation job
+      # renders later — no video is written during analysis.
+      telemetry, _, rallies, player_frames = match_result
     else:
+      player_frames = None
       job["progress"] = "Reviewing your movement and technique..."
       result = PoseAnalyzer().analyze(
           video_path,
@@ -510,6 +692,106 @@ def _run_extraction_worker(job, video_path, mode, player_bbox,
     raise JobFailure(_EXTRACT_ERROR, str(error)) from error
   job["telemetry"] = telemetry
   job["rallies"] = rallies
+  job["player_frames"] = player_frames
+
+
+def _run_window_read_worker(job, video_path, start_frame, end_frame):
+  """Read the matches inside the student's confirmed window, in a thread.
+
+  Three things ride one background pass so the page never blocks on them:
+  the dense rally segmentation decodes every frame OF THE WINDOW (measured
+  52 s for a 17-minute match; `grab()` alone is 40 s — no stride helps,
+  every frame of an mp4 must be decoded to reach the next one; bounding it
+  to the confirmed window cuts that cost one-for-one with the trim), the
+  player identification samples the same range, and the serve extension
+  (only when even sampling found fewer than two figures) resolves a
+  second player from serve moments inside the rallies it just found.
+  """
+  try:
+    capture = cv2.VideoCapture(video_path)
+    fps = capture.get(cv2.CAP_PROP_FPS) or 30
+    total_frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
+    capture.release()
+    rallies = segment_match_rallies(
+        video_path, frame_bounds=(start_frame, end_frame)
+    )
+    # The segmentation already stops at the window edges; the clip makes
+    # those edges exact (a rally running into them keeps its in-window
+    # part) and renumbers the kept rallies.
+    rallies = clip_rallies_to_window(rallies, start_frame, end_frame, fps)
+    scan = find_player_candidates(
+        video_path, frame_bounds=(start_frame, end_frame)
+    )
+    if scan and len(scan.get("persons") or []) < 2 and rallies:
+      scan = extend_scan_with_serve_moments(video_path, scan, rallies)
+  except Exception as error:
+    raise JobFailure(_PREPARE_ERROR, str(error)) from error
+  job["result"] = {
+      "fps": fps,
+      "total_frames": total_frames,
+      "rallies": rallies,
+      "scan": scan,
+  }
+
+
+def _ensure_window_read(video_path, window_frames):
+  """Start (or adopt) the windowed match read; None while it is running.
+
+  Keyed by the video's signature + the confirmed window: a completed read
+  is deterministic for that range, so it doubles as a process-global
+  cache — a page reload or a re-selection of the same file reuses it,
+  boundary unchanged, instead of paying the tens of seconds again.
+  Adjusting the handles commits a new window, which keys a fresh read. A
+  running job is adopted across reloads (the daemon thread keeps working
+  and this page receives the result). When complete, returns
+  {"fps", "total_frames", "rallies", "scan"}.
+  """
+  read_key = video_signature(video_path) + (tuple(window_frames),)
+  status, read_job = _job_state("prepare", read_key)
+  if status == "running":
+    _adopt_running_job(read_job)
+  elif status == "error":
+    st.error(read_job["error_message"])
+    with st.expander("Technical details"):
+      st.code(read_job["error_details"])
+    if st.button("Try reading the match again", key="retry_prepare"):
+      _consume_job("prepare", read_key)
+      _start_job(
+          "prepare",
+          read_key,
+          lambda job: _run_window_read_worker(
+              job, video_path, *window_frames
+          ),
+          _PREPARE_ERROR,
+          progress="Reading your match...",
+      )
+      _status_job_fragment(
+          "prepare",
+          read_key,
+          "Reading your match...",
+          "The scan runs in the background; the player picker appears "
+          "here when it is ready.",
+      )
+    return None
+  elif status == "complete":
+    return read_job["result"]
+  # No read yet for this window: start it now (the boundary step is the
+  # trigger — the picker cannot render without the rallies and the scan).
+  _start_job(
+      "prepare",
+      read_key,
+      lambda job: _run_window_read_worker(job, video_path, *window_frames),
+      _PREPARE_ERROR,
+      progress="Reading your match...",
+  )
+  _status_job_fragment(
+      "prepare",
+      read_key,
+      "Reading your match...",
+      "The scan runs in the background; the player picker appears here "
+      "when it is ready.",
+  )
+  return None
 
 
 def _run_report_worker(job, backend, analysis_model, api_key, ollama_base_url,
@@ -554,14 +836,34 @@ def _run_chat_worker(job, backend, analysis_model, api_key, ollama_base_url,
     raise JobFailure(_CHAT_ERROR, "The coach returned an empty answer.")
 
 
-def _run_annotation_worker(job, video_path, segments, player_bbox):
-  """Write the annotated video in a background thread."""
+def _run_annotation_worker(job, video_path, segments, player_bbox,
+                           player_frames=None):
+  """Write the annotated video in a background thread.
+
+  Match mode renders from the extraction's recorded identity map — the
+  same DualIdentityLabeler Player A / Player B labels the metrics belong
+  to — with no second inference pass. Practice mode (or a match where no
+  identity was recorded, e.g. the picker found no players) keeps the
+  original MediaPipe pass.
+  """
   try:
+    if player_frames:
+      annotated_path = annotate_match_video(
+          video_path, segments or [], player_frames
+      )
+      if annotated_path is None:
+        raise JobFailure(
+            "We couldn't create an annotated video from this clip."
+        )
+      job["annotated_video_path"] = annotated_path
+      return
     result = PoseAnalyzer().analyze(
         video_path,
         segments=segments,
         annotate=True,
     )
+  except JobFailure:
+    raise
   except Exception as error:
     raise JobFailure(_ANNOTATION_ERROR, str(error)) from error
   if result is None:
@@ -686,53 +988,71 @@ if video_path and not Path(video_path).is_file():
   st.session_state.pop("selected_video_path", None)
 
 if video_path is not None:
-  st.caption(f"Selected video: {Path(video_path).name}")
+  # Open Video sits beside the selected video's name, so it works in every
+  # state of the page. Its server registration happens first: a link
+  # click never reruns the script, so the player path must already be
+  # written when the link renders.
+  player_server, player_token, player_paths, player_paths_lock = (
+      get_video_player_server()
+  )
+  with player_paths_lock:
+    player_paths["original"] = video_path
+  selected_caption, open_video_col = st.columns(
+      [0.72, 0.28], gap="small", vertical_alignment="center"
+  )
+  selected_caption.caption(f"Selected video: {Path(video_path).name}")
+  open_video_col.link_button(
+      "Open Video",
+      f"http://127.0.0.1:{player_server.server_port}/{player_token}/original",
+      width="stretch",
+      type="primary",
+  )
   classification = classify_video(video_path)
 
-  # Rally segmentation lives HERE, before the picker: serve moments (a
-  # rally's opening frames) are where an otherwise-undetectable second
-  # player surfaces, so the picker needs the rally starts BEFORE any
-  # analysis. The segmentation is cached on the video's signature across
-  # sessions (cache_data), so it costs one pass per file ever — and the
-  # extraction below reuses it instead of re-segmenting.
+  # The boundary step is INSTANT (a header read): the student sets the
+  # window first, and the match read then decodes exactly that range in a
+  # background job — trimming the recording's head cuts the read's decode
+  # one-for-one. The read carries the three things the picker and the
+  # extraction need: the rallies segmented inside the window, the player
+  # identification over the same frames, and the serve extension (only
+  # when even sampling found fewer than two figures). It is keyed by the
+  # confirmed window in the process-global job store, so unchanged
+  # boundaries reload for free.
   picker_rallies = []
+  match_window = None
   if classification["mode"] == "Full Match":
-    stat = Path(video_path).stat()
-    picker_rallies = get_match_rallies(
-        str(Path(video_path).resolve()), stat.st_size, stat.st_mtime_ns
+    match_window = render_match_window_control(
+        video_path, classification["fps"], classification["total_frames"]
     )
+    scan_result = _ensure_window_read(
+        video_path,
+        (
+            (match_window["start_frame"], match_window["end_frame"])
+            if match_window is not None
+            else (0, classification["total_frames"] - 1)
+        ),
+    )
+    if scan_result is None:
+      # Still reading (or failed — that UI rendered above). The Open Video
+      # link already rendered beside the selected video's name with the
+      # player path registered there, the boundary handles above stay
+      # live, and the script stops before the picker and analysis flow,
+      # which needs the result; the polling fragment triggers the rerun
+      # that renders it the moment the read completes. A handle change
+      # keys a fresh read for the new window.
+      st.caption(
+          "The player picker will appear here as soon as the read of your "
+          "selected footage finishes. This page stays interactive — the "
+          "boundary handles above stay adjustable while it runs."
+      )
+      st.stop()
+    scan = scan_result["scan"]
+    picker_rallies = scan_result["rallies"]
+  else:
+    # Practice clips have no window step: the inline identification scan
+    # (session-cached per video) serves the picker directly.
+    scan = get_player_scan(video_path)
 
-  # Get or compute the player scan; extend it with the serve scan ONCE
-  # so the picker can offer a second player BEFORE any analysis.
-  # Runs before any analysis is clicked: both portraits must be selectable
-  # up front. The scan is cached per video signature in session state; the
-  # serve extension is cached per (scan signature, rally count).
-  scan = get_player_scan(video_path)
-  if (
-      scan
-      and picker_rallies
-      and len(scan.get("persons") or []) < 2
-  ):
-    serve_key = (
-        st.session_state.get("_player_scan_signature"),
-        len(picker_rallies),
-    )
-    if st.session_state.get("_player_scan_serve_key") != serve_key:
-      persons_before = len(scan.get("persons") or [])
-      with st.spinner("Checking the serve moments for a second player..."):
-        scan = extend_scan_with_serve_moments(
-            video_path, scan, picker_rallies
-        )
-      st.session_state["_player_scan"] = scan
-      st.session_state["_player_scan_serve_key"] = serve_key
-      # The picker records are REBUILT from a both-players serve frame when
-      # a second figure is found: the previous "Player A" choice may not be
-      # the same person as the new "Player A", so reset the radio instead
-      # of silently re-pointing an old choice at a different player.
-      if len(scan.get("persons") or []) != persons_before:
-        st.session_state.pop(
-            f"_player_choice_{Path(video_path).stat().st_mtime_ns}", None
-        )
   # Pick the player to follow before any analysis starts; the choice is
   # remembered in session state and reset when a different video is loaded.
   # The fifth value is the picker's side column, right of the picker frame;
@@ -744,13 +1064,32 @@ if video_path is not None:
       player_appearance,
       player_proportions,
       player_embedding,
-  ) = render_player_picker(video_path)
+  ) = render_player_picker(video_path, scan)
 
   # Extraction (rallies, pose, shuttle) never touches the coaching backend,
   # so its cache key covers only the video, its detected mode, and the
   # picked player: extracted telemetry survives coaching-model changes. The
   # coach report is cached under a key that additionally pins the
   # backend/model.
+  # BOTH picker records go to the extraction: the chosen one seeds the
+  # chosen-player tracking, and both seed the dual-identity labeler whose
+  # Player A / Player B recording keeps labels consistent across rallies
+  # and court-end swaps for the annotated video.
+  chosen_record = None
+  opponent_record = None
+  if player_choice and player_choice.startswith("Player "):
+    picked_label = player_choice.split(" ", 1)[1]
+    scan_persons = (scan or {}).get("persons") or []
+    chosen_record = next(
+        (p for p in scan_persons if p.get("label") == picked_label), None
+    )
+    opponent_record = next(
+        (
+            p for p in scan_persons
+            if p.get("label") and p.get("label") != picked_label
+        ),
+        None,
+    )
   extraction_key = (
       str(Path(video_path).resolve()),
       Path(video_path).stat().st_size,
@@ -789,6 +1128,7 @@ if video_path is not None:
         "key": extraction_key,
         "telemetry": extracted_telemetry,
         "rallies": extracted_rallies,
+        "player_frames": extraction_job.get("player_frames"),
         "annotated_video_path": None,
         "job_started": extraction_job["started"],
     }
@@ -836,14 +1176,14 @@ if video_path is not None:
     )
   player_url = f"http://127.0.0.1:{player_server.server_port}/{player_token}"
 
-  # The open-video links and the annotated-video slot sit in the picker's
-  # side column, right of the picker frame. The slot renders AFTER the
-  # promotions and the player-server paths write above, so on the rerun
-  # that promotes a finished annotation the open link renders in the same
-  # pass with the server paths already in place (a link click never reruns
-  # the script to repair them).
+  # The annotated-video slot stays in the picker's side column, right of
+  # the picker frame — the original video's Open Video link moved up beside
+  # the selected video's name. The slot renders AFTER the promotions and
+  # the player-server paths write above, so on the rerun that promotes a
+  # finished annotation the open link renders in the same pass with the
+  # annotated path already in place (a link click never reruns the script
+  # to repair it).
   with picker_side:
-    st.link_button("Open original video", f"{player_url}/original")
     annotation_status, annotation_job = _job_state(
         "annotation", extraction_key
     )
@@ -883,6 +1223,18 @@ if video_path is not None:
       annotated_slot.link_button(
           "Open annotated video", f"{player_url}/annotated"
       )
+      # Identity honesty: when much of the match was labelled with a "?"
+      # rather than a confident Player A / Player B, say so next to the
+      # video instead of letting the chips speak for themselves.
+      dual = (extraction_record or {}).get("telemetry", {}).get(
+          "dual_tracking"
+      ) or {}
+      if dual and dual.get("verified_ratio", 1.0) < 0.5:
+        st.caption(
+            "Player A / Player B labels were uncertain for much of this "
+            f"match ({int(round(dual.get('verified_ratio', 0.0) * 100))}% "
+            "verified) — watch for gray \"?\" chips in the video."
+        )
     elif extraction_record:
       # Writing a second video takes minutes, so it runs in the
       # background and is started only when asked.
@@ -904,11 +1256,15 @@ if video_path is not None:
             if classification["mode"] == "Full Match"
             else None
         )
+        recorded_frames = (
+            extraction_record.get("player_frames") or None
+        )
         _start_job(
             "annotation",
             extraction_key,
             lambda job: _run_annotation_worker(
                 job, video_path, segments, player_bbox,
+                player_frames=recorded_frames,
             ),
             _ANNOTATION_ERROR,
             progress="Creating your annotated video...",
@@ -968,10 +1324,15 @@ if video_path is not None:
           "extraction",
           extraction_key,
           lambda job: _run_extraction_worker(
-              job, video_path, classification["mode"], player_bbox,
-              player_appearance, player_proportions, player_embedding,
+              job, video_path, classification["mode"], chosen_record,
+              opponent_record,
               detected_rallies=picker_rallies,
               frame_stride=2,
+              frame_bounds=(
+                  (match_window["start_frame"], match_window["end_frame"])
+                  if match_window is not None
+                  else None
+              ),
           ),
           _EXTRACT_ERROR,
           progress="Reviewing your video...",

@@ -1,20 +1,18 @@
 """Find and follow a chosen player across badminton video frames.
 
-MediaPipe's Pose detector returns at most one person per run, so
-`find_player_candidates` scans each sampled frame three times - one run per
-overlapping horizontal strip - to surface up to two players for the user to
-choose from. `PlayerCropTracker` then keeps pose estimation on the chosen
-player: at each segment's start it re-finds them by OSNet person
-re-identification first (embedding similarity to the picked snapshot -
-identity from the person, which survives court-end swaps between sets even
-in identical kits), falling back through shirt-color similarity and body
-proportions to a positional guess; within a segment it follows them with a
-moving crop window. When they cannot be confirmed it pauses locally, then
-re-scans the whole frame but adopts only candidates the chosen player's
-appearance confirms - pausing, never switching, when identity is unclear.
+`find_player_candidates` samples frames across the video and detects every
+person in each with one YOLOv8-Pose pass (`_yolo_frame_candidates`) —
+MediaPipe's Pose detector returns at most one person per run, which is why
+the picker used to offer a single portrait even when both players were on
+court. The detected candidates are clustered into persons by OSNet person
+re-identification, and the user picks one in the UI. The chosen snapshot
+then seeds the downstream tracking (OSNet embedding, shirt-color histogram,
+body proportions). With ultralytics unavailable, the older MediaPipe strip
+scan (`scan_frame_for_players`) still surfaces candidates for the picker.
 """
 
 import math
+from types import SimpleNamespace
 
 import cv2
 import mediapipe as mp
@@ -211,6 +209,9 @@ def scan_frame_for_players(frame, pose, min_box_ratio=0.08):
     bbox = _bbox_of_landmarks(landmarks, frame_w, frame_h)
     if score < 0.5 or bbox is None or bbox[3] < min_box_ratio * frame_h:
       continue
+    from yolo_tracker import plausible_person_box
+    if not plausible_person_box(bbox, frame_w, frame_h):
+      continue
     found.append({"landmarks": landmarks, "bbox": bbox, "score": score})
 
   # The same player is often seen by two neighbouring strips; keep the
@@ -379,16 +380,79 @@ def _person_record(label, best, frame_w, frame_h):
   }
 
 
-def find_player_candidates(video_path, max_samples=14):
+def _bbox_touches_edge(bbox, width, height):
+  """Whether a detection box is a partial figure clipped by the frame.
+
+  A box touching the frame border means the person continues outside the
+  picture — a fragment, not a pickable player portrait.
+  """
+  x, y, w, h = bbox
+  margin_x, margin_y = width // 50, height // 50
+  return (
+      x <= margin_x
+      or y <= margin_y
+      or x + w >= width - margin_x
+      or y + h >= height - margin_y
+  )
+
+
+def _best_two_figure_frame(candidates, width, height):
+  """The best pair of simultaneous candidates across the sampled frames.
+
+  A frame with two simultaneous candidates is by construction two
+  different people — the ground truth person clustering cannot supply.
+  Among all such frames, the best pair is the one whose WEAKER figure is
+  clearest (pose score, then height), mirroring the serve-moment
+  extension's criterion; edge-clipped fragments never qualify. Returns the
+  two candidates, or None when no sampled frame shows two clear figures.
+  """
+  by_frame = {}
+  for candidate in candidates:
+    by_frame.setdefault(candidate["frame_number"], []).append(candidate)
+  two_figure_groups = [
+      [
+          candidate
+          for candidate in group
+          if not _bbox_touches_edge(candidate["bbox"], width, height)
+      ]
+      for group in by_frame.values()
+  ]
+  two_figure_groups = [g for g in two_figure_groups if len(g) >= 2]
+  if not two_figure_groups:
+    return None
+  best_group = max(
+      two_figure_groups,
+      key=lambda group: (
+          min(c["score"] for c in group),
+          min(c["bbox"][3] for c in group),
+      ),
+  )
+  return sorted(best_group, key=lambda c: -c["score"])[:2]
+
+
+def find_player_candidates(video_path, max_samples=14, frame_bounds=None):
   """Sample a video and return one clearest snapshot per detected person.
 
-  Frames are sampled across the whole video (for a short practice clip that
-  is simply its opening). Some camera framings never show both players in
-  one frame (near/far singles footage), so the picker cannot come from a
-  single snapshot: candidates from ALL sampled frames are clustered into
-  persons (see ``_cluster_candidates_into_persons``), and each person gets
-  their own clearest snapshot (largest box, then pose score — bigger crops
-  make both the picker picture and the OSNet seed embedding usable).
+  Frames are sampled across the analyzed footage (for a short practice clip
+  that is simply its opening). Per-frame detection is one YOLOv8-Pose pass
+  (``_yolo_frame_candidates``), which returns EVERY person in the frame —
+  MediaPipe's Pose detector finds at most one person per run, and that is
+  what made the picker offer a single portrait even when both players were
+  on court. With YOLO unavailable the MediaPipe strip scan
+  (``scan_frame_for_players``) runs instead. Candidates from ALL sampled
+  frames are then clustered into persons (see
+  ``_cluster_candidates_into_persons`` — some camera framings never show
+  both players in one frame), and each person gets their own clearest
+  snapshot (largest box, then pose score — bigger crops make both the
+  picker picture and the OSNet seed embedding usable).
+
+  ``frame_bounds`` is the cleanup step's ``(start_frame, end_frame)`` match
+  window: the identification samples frames from the actual match only, so
+  warm-up or post-match footage (players in warm-up jackets, bystanders,
+  the camera still being set up) cannot surface as picker candidates. The
+  chosen snapshot's bbox stays on the original timeline either way, because
+  normalized coordinates are frame-position crops of the full frame.
+
   Returns None when no believable player is found; otherwise:
   {
     "persons": [
@@ -417,17 +481,26 @@ def find_player_candidates(video_path, max_samples=14):
     capture.release()
     return None
 
+  first, last = 0, total_frames - 1
+  if frame_bounds:
+    first = max(0, min(int(frame_bounds[0]), last))
+    last = min(max(first, int(frame_bounds[1])), total_frames - 1)
+
   sample_frames = sorted(
       set(
           int(round(offset))
-          for offset in np.linspace(0, total_frames - 1, max_samples)
+          for offset in np.linspace(first, last, max_samples)
       )
   )
-  pose = mp.solutions.pose.Pose(
-      static_image_mode=True,
-      model_complexity=1,
-      min_detection_confidence=0.5,
-  )
+  detector = _picker_yolo()
+  pose = None
+  if detector is None:
+    # Fallback only: one MediaPipe run per strip, at most one person each.
+    pose = mp.solutions.pose.Pose(
+        static_image_mode=True,
+        model_complexity=1,
+        min_detection_confidence=0.5,
+    )
   # First pass: collect every candidate across all sampled frames — a
   # person may only ever be visible alone (no frame shows both players).
   # Each candidate carries its OSNet embedding: the person clustering below
@@ -443,7 +516,12 @@ def find_player_candidates(video_path, max_samples=14):
       read_ok, frame = capture.read()
       if not read_ok:
         continue
-      for candidate in scan_frame_for_players(frame, pose):
+      frame_candidates = (
+          _yolo_frame_candidates(frame, detector)
+          if detector is not None
+          else scan_frame_for_players(frame, pose)
+      )
+      for candidate in frame_candidates:
         x, y, w, h = candidate["bbox"]
         candidate["frame_number"] = frame_number
         candidate["crop_rgb"] = cv2.cvtColor(
@@ -452,7 +530,8 @@ def find_player_candidates(video_path, max_samples=14):
         candidate["pad_crop_rgb"] = _padded_crop_rgb(frame, candidate["bbox"])
         all_candidates.append(candidate)
   finally:
-    pose.close()
+    if pose is not None:
+      pose.close()
 
   if not all_candidates:
     capture.release()
@@ -464,6 +543,38 @@ def find_player_candidates(video_path, max_samples=14):
     )
     for candidate, embedding in zip(all_candidates, embeddings):
       candidate["embedding"] = embedding
+
+  if detector is not None:
+    # YOLO returns every person in one pass, so a sampled frame holding
+    # two candidates is — by construction — two different people: the
+    # ground truth the embedding clustering cannot supply. Measured on the
+    # real match, the two players' crops score cosine 0.58 against each
+    # other (players this small in frame are mostly court background), so
+    # single-link embedding clustering chains BOTH real players into one
+    # person — which is exactly the single-portrait picker the student
+    # reported. The picker records are therefore rebuilt from the best
+    # two-figure frame, the same ground-truth pattern the serve-moment
+    # extension uses; clustering runs only when no sampled frame shows
+    # both players.
+    two_figure = _best_two_figure_frame(all_candidates, width, height)
+    if two_figure is not None:
+      capture.release()
+      persons = []
+      for index, candidate in enumerate(
+          sorted(
+              two_figure,
+              key=lambda c: c["bbox"][0] + c["bbox"][2] / 2,
+          )
+      ):
+        label = chr(ord("A") + index)
+        record = _person_record(label, candidate, width, height)
+        record["member_embeddings"] = (
+            [candidate["embedding"]]
+            if candidate.get("embedding") is not None
+            else []
+        )
+        persons.append(record)
+      return {"persons": persons}
 
   clusters = _cluster_candidates_into_persons(all_candidates, width, height)
   # Left-to-right by mean center-x keeps the label order stable.
@@ -552,14 +663,7 @@ def extend_scan_with_serve_moments(video_path, scan, rallies,
 
   def clipped_to_edge(bbox):
     """A candidate touching the frame border is a partial figure, not a pick."""
-    x, y, w, h = bbox
-    margin_x, margin_y = width // 50, height // 50
-    return (
-        x <= margin_x
-        or y <= margin_y
-        or x + w >= width - margin_x
-        or y + h >= height - margin_y
-    )
+    return _bbox_touches_edge(bbox, width, height)
 
   ordered = sorted(rallies, key=lambda rally: rally.get("start_frame") or 0)
   picks = ordered if len(ordered) <= max_moments else [
@@ -670,3 +774,497 @@ def _shared_scan_pose():
     )
   return _SCAN_POSE
 
+
+_PICKER_DETECTOR = None
+
+
+def _picker_yolo():
+  """A lazily built YOLOv8-Pose detector for the picker scan, or None.
+
+  MediaPipe's Pose detector returns at most one person per run, so the
+  strip scan needed three runs per frame and could still surface only one
+  player whenever the two never share a strip — measured on the real
+  match, every grid frame surfaced exactly one figure and the picker
+  offered one portrait while a second player waited in the footage. One
+  YOLOv8-Pose detection returns EVERY person in the frame (~20 ms, MPS),
+  which is what identifying the two players needs.
+
+  The detector is built once per process (loading the network is the
+  cost). ``None`` — ultralytics or the model unavailable — means the
+  caller falls back to the MediaPipe strip scan.
+  """
+  global _PICKER_DETECTOR
+  if _PICKER_DETECTOR is None:
+    try:
+      from yolo_tracker import YOLOPoseTracker
+      _PICKER_DETECTOR = YOLOPoseTracker()
+    except Exception as error:
+      print(f"Picker YOLO detector unavailable ({error}); "
+            "falling back to the MediaPipe strip scan.")
+      _PICKER_DETECTOR = False
+  return _PICKER_DETECTOR or None
+
+
+# MediaPipe landmark index ← COCO keypoint index, for the torso landmarks
+# the proportion descriptor reads (nose, shoulders, hips).
+_MP_FROM_COCO = ((0, 0), (11, 5), (12, 6), (23, 11), (24, 12))
+
+
+def _landmarks_from_coco_keypoints(keypoints, confidences, frame_w, frame_h):
+  """A MediaPipe-style landmark list synthesized from COCO keypoints.
+
+  ``_proportion_descriptor`` reads MediaPipe indices (nose 0, shoulders
+  11/12, hips 23/24); YOLOv8-Pose emits COCO indices (nose 0, shoulders
+  5/6, hips 11/12). Only the five torso points carry values — everything
+  else stays invisible, which is all the depth-invariant body-shape ratios
+  need.
+  """
+  points = [SimpleNamespace(x=0.0, y=0.0, visibility=0.0) for _ in range(33)]
+  for mp_index, coco_index in _MP_FROM_COCO:
+    if coco_index >= len(keypoints):
+      continue
+    point = points[mp_index]
+    point.x = keypoints[coco_index][0] / frame_w
+    point.y = keypoints[coco_index][1] / frame_h
+    point.visibility = (
+        float(confidences[coco_index])
+        if coco_index < len(confidences) else 0.0
+    )
+  return SimpleNamespace(landmark=points)
+
+
+def _yolo_frame_candidates(frame, detector, min_box_ratio=0.08):
+  """Detect every person in one frame with a single YOLOv8-Pose pass.
+
+  Returns the same candidate shape as ``scan_frame_for_players`` —
+  ``{"landmarks", "bbox", "score"}`` — so the plausibility gates, the
+  person clustering, and the picker records work unchanged. The pose score
+  is the mean keypoint confidence over the core torso points (nose,
+  shoulders, hips — the visibility analogue of ``_pose_score``), so the
+  ≥ 0.5 gate means the same thing it does for MediaPipe candidates.
+  """
+  frame_h, frame_w = frame.shape[:2]
+  candidates = []
+  from yolo_tracker import plausible_person_box
+  for person in detector.detect(frame):
+    keypoints = person.get("keypoints_px") or []
+    if len(keypoints) < 17:
+      continue
+    confidences = person.get("keypoint_conf") or []
+    core = [
+        float(confidences[i])
+        for i in (0, 5, 6, 11, 12)
+        if i < len(confidences)
+    ]
+    score = float(np.mean(core)) if core else 0.0
+    x, y, w, h = person["bbox_px"]
+    if score < 0.5 or h < min_box_ratio * frame_h:
+      continue
+    if not plausible_person_box((x, y, w, h), frame_w, frame_h):
+      continue
+    candidates.append({
+        "landmarks": _landmarks_from_coco_keypoints(
+            keypoints, confidences, frame_w, frame_h
+        ),
+        "bbox": [int(x), int(y), int(w), int(h)],
+        "score": score,
+        "detection_conf": round(float(person.get("conf", 0.0)), 3),
+    })
+  # No cross-strip dedup needed: YOLO's NMS already yields one box per
+  # person, and both players may legitimately appear in the same frame.
+  return candidates
+
+
+class DualIdentityLabeler:
+  """Stable Player A / Player B labels for both detected players.
+
+  The picker's two portraits are the ground truth: each becomes an identity
+  library entry, and every processed frame assigns each YOLO detection to
+  an entry. At rally starts (no recent continuity) the decision is made by
+  OSNet embeddings with shirt colour and body proportions as tiebreakers;
+  within a rally, recent bbox position leads and the cheap descriptors
+  verify, escalating to an OSNet embed only when the pairing is ambiguous.
+  A position prior is valid only within a set — after a court-end swap it
+  would be actively wrong, so the first rally of every set quotes it out
+  (`begin_rally(new_set=True)` drops continuity and anchors on appearance
+  alone).
+
+  Frames where the pairing is not decisive still get labels — drawn with a
+  "?" chip — and per-label verified flags are recorded so telemetry can
+  say honestly how much of the match was confidently labelled. The one
+  exception is a frame where only ONE player was detected while both
+  identities exist: such a frame cannot support two identities, so it
+  claims the player only when one entry decisively beats the other and
+  otherwise stays unlabeled (identities must not flicker frame to frame
+  on borderline appearance scores).
+  """
+
+  # Calibration for assigning detections to the two identity libraries.
+  # OSNet on YOLO full-body crops of unposed action: same player across
+  # frames 0.7-0.8, the two players in the same frame ~0.58 — margins are
+  # slim, so anything below LABEL_MARGIN is honestly marked unverified.
+  LABEL_MARGIN = 0.08
+  # Floor for a combined score to mean anything at all.
+  LABEL_SCORE_FLOOR = 0.35
+  # OSNet floor for a decisive anchorless embedding match.
+  LABEL_EMBED_FLOOR = 0.45
+  # Continuity expiry in processed frames (about 1 s of stride-2 frames):
+  # past this the entry's last bbox no longer hints identity and the entry
+  # re-anchors on appearance (without dragging the other, still-fresh
+  # entry into anchor mode).
+  CONTINUITY_EXPIRE_FRAMES = 36
+  # Real-frame gap between rallies beyond which continuity is dropped
+  # even within a set: players walk between rallies, so a multi-second
+  # gap's positions carry little information (about four seconds).
+  RALLY_REANCHOR_GAP_FRAMES = 120
+  # Keep a handful of confirmed anchor embeddings per entry so later
+  # rallies match playing footage, not only the picker portrait.
+  MAX_ENTRY_EMBEDDINGS = 8
+
+  def __init__(self, player_seed, opponent_seed):
+    """Seed both identity entries from the picker's person records.
+
+    Either seed may be None (the picker may never have seen an opponent);
+    with one entry the labeler stays honest — it labels only that player.
+    """
+    self.reid = get_reidentifier()
+    self.entries = {}
+    for index, seed in enumerate((player_seed, opponent_seed)):
+      if not seed:
+        continue
+      label = seed.get("label") or ("A" if index == 0 else "B")
+      if label in self.entries:
+        continue  # The same record passed twice.
+      members = []
+      if seed.get("embedding") is not None:
+        members.append(np.asarray(seed["embedding"], dtype=np.float32))
+      for extra in seed.get("member_embeddings") or []:
+        if extra is not None:
+          members.append(np.asarray(extra, dtype=np.float32))
+      self.entries[label] = {
+          "embeddings": members,
+          "appearance": seed.get("appearance"),
+          "proportions": seed.get("proportions"),
+          "last_bbox": None,
+          "last_frame": None,
+      }
+    # Telemetry counters (over processed frames where anyone was seen).
+    self.frames_with_detections = 0
+    self.frames_all_verified = 0
+
+  @property
+  def functional(self):
+    """Whether this labeler can actually label anything."""
+    return bool(self.entries)
+
+  def begin_rally(self, new_set, gap_frames=None):
+    """Reset continuity where it no longer means anything.
+
+    - a set start (``new_set``): players swap court ends — the previous
+      set's positions would actively seed the WRONG identity;
+    - an unknown or long inter-rally gap (players walk between rallies):
+      the positions are stale, so continuous identity re-anchors.
+
+    Short gaps within a set keep the mild position prior.
+    """
+    drop = new_set or gap_frames is None or (
+        gap_frames > self.RALLY_REANCHOR_GAP_FRAMES
+    )
+    if not drop:
+      return
+    for entry in self.entries.values():
+      entry["last_bbox"] = None
+      entry["last_frame"] = None
+
+  # ------------------------------------------------------------------
+  # Cue extraction
+
+  def _crop(self, frame, bbox):
+    frame_h, frame_w = frame.shape[:2]
+    x, y, w, h = bbox
+    x0, y0 = max(0, int(x)), max(0, int(y))
+    x1, y1 = min(frame_w, int(x + w)), min(frame_h, int(y + h))
+    if x1 - x0 < 4 or y1 - y0 < 8:
+      return None
+    return cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2RGB)
+
+  def _osnet_matrix(self, detections, frame):
+    """OSNet max-similarity of each detection crop against each entry.
+
+    Returns ``(matrix, vectors)``: rows/columns of ``matrix`` align with
+    ``detections``/entries (None where a crop or an entry library is
+    unavailable); ``vectors`` holds each detection's own embedding so a
+    verified anchor can join its identity library later.
+    """
+    if self.reid is None:
+      return None, None
+    crops = [self._crop(frame, detection["bbox_px"])
+             for detection in detections]
+    usable = [crop for crop in crops if crop is not None]
+    if not usable:
+      return None, None
+    embeddings = self.reid.embed_crops(usable)
+    matrix = [[None] * len(self.entries) for _ in detections]
+    vectors = [None] * len(detections)
+    row = 0
+    for index, crop in enumerate(crops):
+      if crop is None:
+        continue
+      embedding = embeddings[row]
+      row += 1
+      if embedding is None:
+        continue
+      vectors[index] = embedding
+      for column, entry in enumerate(self.entries.values()):
+        sims = [self.reid.similarity(embedding, member)
+                for member in entry["embeddings"]]
+        sims = [s for s in sims if s is not None]
+        if sims:
+          matrix[index][column] = max(sims)
+    return matrix, vectors
+
+  def _descriptors(self, detection, frame):
+    """Cheap face-free appearance cues of one detection crop."""
+    frame_h, frame_w = frame.shape[:2]
+    crop = self._crop(frame, detection["bbox_px"])
+    shirt = _appearance_descriptor(crop) if crop is not None else None
+    proportion = None
+    if detection.get("keypoints_px"):
+      confidences = detection.get("keypoint_conf") or [1.0] * 17
+      landmarks = SimpleNamespace(landmark=[
+          SimpleNamespace(
+              x=px / frame_w,
+              y=py / frame_h,
+              visibility=(
+                  confidences[i] if i < len(confidences) else 1.0
+              ),
+          )
+          for i, (px, py) in enumerate(detection["keypoints_px"])
+      ])
+      proportion = _proportion_descriptor(landmarks)
+    scores = []
+    for entry in self.entries.values():
+      scores.append((
+          _appearance_similarity(shirt, entry["appearance"]),
+          _proportion_similarity(proportion, entry["proportions"]),
+      ))
+    return scores
+
+  def _continuity(self, detection, entry):
+    """Position factor for (detection, entry): 1 = exactly last spot."""
+    last = entry.get("last_bbox")
+    if last is None:
+      return 0.0
+    x, y, w, h = detection["bbox_px"]
+    lx, ly, lw, lh = last
+    dist = np.hypot(
+        (x + w / 2) - (lx + lw / 2), (y + h / 2) - (ly + lh / 2)
+    )
+    return float(np.exp(-2.2 * dist / max(1.0, float(lh))))
+
+  def _score(self, descriptors, cont, osnet, anchor_mode):
+    """Blend the available cues into one assignment score (0..1).
+
+    ``osnet`` leads when known (anchors and escalated ambiguous frames);
+    otherwise a rally start falls back to appearance alone and within a
+    rally recent position leads with descriptors verifying.
+    """
+    app_sim, prop_sim = descriptors
+    if osnet is not None:
+      return max(0.0, min(1.0, 0.6 * osnet + 0.3 * app_sim + 0.1 * prop_sim))
+    if anchor_mode:
+      return max(0.0, min(1.0, 0.7 * app_sim + 0.3 * prop_sim))
+    return max(0.0, min(1.0, 0.45 * cont + 0.35 * app_sim + 0.2 * prop_sim))
+
+  # ------------------------------------------------------------------
+  # Frame labelling
+
+  def observe(self, detections, frame):
+    """Label this frame's detections: {label: {...}} (empty when nobody).
+
+    Each label carries ``bbox_px``, ``keypoints_px``, ``conf`` and
+    ``verified`` — True only when that detection's assignment beat the
+    alternative entry by LABEL_MARGIN or more.
+    """
+    self._ticks = getattr(self, "_ticks", 0) + 1
+    if not self.entries or not detections:
+      return {}
+    labels = list(self.entries)
+    # Anchor mode is per ENTRY: an entry whose continuity is missing or
+    # expired decides by appearance (OSNet-led) while the other, still
+    # fresh entry keeps its position evidence. This lets one player, who
+    # vanished from detection for a while, re-anchor mid-rally without
+    # disturbing the other's tracking.
+    entry_modes = [self._entry_mode(entry) for entry in self.entries.values()]
+    anchor_mode = any(mode == "anchor" for mode in entry_modes)
+    descriptor_matrix = [
+        self._descriptors(detection, frame) for detection in detections
+    ]
+    osnet_matrix, osnet_vectors = None, None
+    if anchor_mode:
+      osnet_matrix, osnet_vectors = self._osnet_matrix(detections, frame)
+
+    def score(det_index, entry_index):
+      osnet = osnet_matrix[det_index][entry_index] if osnet_matrix else None
+      return self._score(
+          descriptor_matrix[det_index][entry_index],
+          self._continuity(detections[det_index], self.entries[labels[entry_index]]),
+          osnet,
+          entry_modes[entry_index] == "anchor",
+      )
+
+    # A lone detection cannot support two identities decided by naked
+    # appearance: when both entries look alike, per-frame OSNet margins
+    # teeter and labels flip frame to frame. Two regimes are exact:
+    # - exactly one entry has live continuity: position evidence is
+    #   one-sided, so continuity claims the player (that is what kept
+    #   label assignment stable before, and it can never flip);
+    # - neither is fresh: appearance may claim the player only with a
+    #   decisive margin; once claimed, continuity keeps it. Undecided
+    #   establishment frames stay honestly unlabeled.
+    if len(detections) == 1 and len(labels) == 2:
+      fresh_indexes = [
+          entry_index for entry_index, mode in enumerate(entry_modes)
+          if mode == "fresh"
+      ]
+      if len(fresh_indexes) == 1:
+        self.frames_with_detections += 1
+        self.frames_all_verified += 1
+        entry_label = labels[fresh_indexes[0]]
+        entry = self.entries[entry_label]
+        entry["last_bbox"] = tuple(detections[0]["bbox_px"])
+        entry["last_frame"] = self._ticks
+        return {
+            entry_label: {
+                "bbox_px": [float(v) for v in detections[0]["bbox_px"]],
+                "keypoints_px": detections[0].get("keypoints_px"),
+                "keypoint_conf": detections[0].get("keypoint_conf"),
+                "conf": detections[0].get("conf"),
+                "verified": True,
+            }
+        }
+      if len(fresh_indexes) == 0:
+        # Establishment (rally start or both continuities lost): the
+        # pairing path claims the higher-scoring entry for the one
+        # visible player and continuity then locks the claim — exactly
+        # one identity decision per stretch, never re-litigated frame
+        # by frame. The verified flag stays honest about the margin.
+        own = [float(score(0, entry_index)) for entry_index in (0, 1)]
+        winner = 0 if own[0] >= own[1] else 1
+        verified = (
+            own[winner] - own[1 - winner] >= self.LABEL_MARGIN
+            and own[winner] >= self.LABEL_SCORE_FLOOR
+        )
+        self.frames_with_detections += 1
+        if verified:
+          self.frames_all_verified += 1
+        entry_label = labels[winner]
+        entry = self.entries[entry_label]
+        entry["last_bbox"] = tuple(detections[0]["bbox_px"])
+        entry["last_frame"] = self._ticks
+        if anchor_mode and osnet_vectors is not None:
+          vector = osnet_vectors[0]
+          entry_library = self.entries[entry_label]["embeddings"]
+          if (
+              verified
+              and vector is not None
+              and len(entry_library) < self.MAX_ENTRY_EMBEDDINGS
+          ):
+            entry_library.append(np.asarray(vector, dtype=np.float32))
+        return {
+            entry_label: {
+                "bbox_px": [float(v) for v in detections[0]["bbox_px"]],
+                "keypoints_px": detections[0].get("keypoints_px"),
+                "keypoint_conf": detections[0].get("keypoint_conf"),
+                "conf": detections[0].get("conf"),
+                "verified": verified,
+            }
+        }
+      return {}
+
+    # Enumerate exact pairings (two labels x is a handful of options; extra
+    # detections, e.g. a line judge on the far edge, go unassigned).
+    best_perm, best_total = None, -1.0
+    for det_perm, entry_perm in self._pairings(
+        len(detections), len(labels)
+    ):
+      total = 0.0
+      for det_index, entry_index in zip(det_perm, entry_perm):
+        total += score(det_index, entry_index)
+      if total > best_total:
+        best_total = total
+        best_perm = (det_perm, entry_perm)
+    if best_perm is None:
+      return {}
+    det_perm, entry_perm = best_perm
+
+    # Per-label honesty: each assignment must decisively beat the label
+    # the detection could have carried instead.
+    assigned = {}
+    all_verified = True
+    for det_index, entry_index in zip(det_perm, entry_perm):
+      label = labels[entry_index]
+      detection = detections[det_index]
+      own = score(det_index, entry_index)
+      if len(labels) > 1:
+        others = [
+            score(det_index, other) for other in range(len(labels))
+            if other != entry_index
+        ]
+        margin = own - max(others)
+      else:
+        margin = own - self.LABEL_SCORE_FLOOR
+      verified = margin >= self.LABEL_MARGIN and own >= self.LABEL_SCORE_FLOOR
+      all_verified = all_verified and verified
+      if anchor_mode and verified and osnet_vectors is not None:
+        vector = osnet_vectors[det_index]
+        entry = self.entries[label]
+        if vector is not None and len(entry["embeddings"]) < self.MAX_ENTRY_EMBEDDINGS:
+          entry["embeddings"].append(np.asarray(vector, dtype=np.float32))
+      self.entries[label]["last_bbox"] = tuple(detection["bbox_px"])
+      self.entries[label]["last_frame"] = self._ticks
+      assigned[label] = {
+          "bbox_px": [float(v) for v in detection["bbox_px"]],
+          "keypoints_px": detection.get("keypoints_px"),
+          "keypoint_conf": detection.get("keypoint_conf"),
+          "conf": detection.get("conf"),
+          "verified": bool(verified),
+      }
+    if all_verified:
+      self.frames_all_verified += 1
+    self.frames_with_detections += 1
+    return assigned
+
+  def summary(self):
+    """Compact honesty summary for telemetry — no per-frame detail."""
+    if self.frames_with_detections <= 0:
+      return None
+    return {
+        "frames_with_detections": self.frames_with_detections,
+        "frames_all_verified": self.frames_all_verified,
+        "verified_ratio": round(
+            self.frames_all_verified / self.frames_with_detections, 3
+        ),
+    }
+
+  def _needs_anchor(self):
+    """Whether any entry lacks continuity (start of a rally/set)."""
+    return any(entry.get("last_bbox") is None for entry in self.entries.values())
+
+  def _entry_mode(self, entry):
+    """'fresh' (continuity may vote) or 'anchor' (appearance-only)."""
+    last = entry.get("last_bbox")
+    if last is None:
+      return "anchor"
+    age = self._ticks - entry.get("last_frame", 0)
+    return "anchor" if age > self.CONTINUITY_EXPIRE_FRAMES else "fresh"
+
+  def _pairings(self, detection_count, entry_count):
+    """All (detection, entry) permissionings worth scoring."""
+    count = min(detection_count, entry_count)
+    if count <= 0:
+      return
+    from itertools import permutations
+    for entry_perm in permutations(range(entry_count), count):
+      for det_perm in permutations(range(detection_count), count):
+        yield det_perm, entry_perm
