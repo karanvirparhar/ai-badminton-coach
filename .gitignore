@@ -1,4 +1,46 @@
-.venv/
+# macOS
+.DS_Store
+
+# Python
 __pycache__/
-examples/
-models/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.coverage
+*.cover
+*.pyc
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Model files (too large for git)
+*.pt
+*.pth
+*.onnx
+*.mlpackage/
+*.zip
+
+# Data / outputs
+*.mp4
+*.mov
+*.avi
+*.json
+!examples/
+!*.py
+
+# Streamlit
+.streamlit/
+
+# Logs
+*.log
+
+# OS
+Thumbs.db
