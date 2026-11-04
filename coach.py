@@ -177,7 +177,7 @@ question; describe only what is visible in them."""
       return
     raise ValueError(f"Unsupported coaching provider: {self.backend}")
 
-  def stream_match_feedback(self, video_path, match_telemetry):
+  def stream_match_feedback(self, video_path, match_telemetry, reel_path=None):
     """Yield the match report incrementally as the model writes it."""
     if self.backend == "ollama":
       yield from self._stream_ollama(
@@ -195,6 +195,7 @@ question; describe only what is visible in them."""
               or match_telemetry.get("activity_windows")
               or []
           ),
+          reel_path=reel_path,
       )
       return
     raise ValueError(f"Unsupported coaching provider: {self.backend}")
@@ -671,7 +672,7 @@ visual context and describe only what is visible."""
           "Start Ollama and try again."
       ) from error
 
-  def _stream_gemini(self, video_path, prompt, system_instruction, segments=None):
+  def _stream_gemini(self, video_path, prompt, system_instruction, segments=None, reel_path=None, progress_callback=None):
     """Yield a Gemini video-grounded response incrementally.
 
     Shares the sync path's upload/reel handling (`_consult_gemini`):
@@ -682,17 +683,26 @@ visual context and describe only what is visible."""
       raise ValueError("A Gemini API key is required.")
 
     upload_path = video_path
-    reel_path = None
-    if segments:
-      reel_path = self.build_match_reel(video_path, segments)
+    # Use pre-created reel if provided, otherwise build one from segments
+    if reel_path and os.path.exists(reel_path):
+      upload_path = reel_path
+    elif segments:
+      if progress_callback:
+        progress_callback("Preparing highlight reel...")
+      reel_path = self.build_match_reel(video_path, segments, progress_callback=progress_callback)
       if reel_path:
         upload_path = reel_path
+
+    if progress_callback:
+      progress_callback("Uploading video to coach...")
 
     client = genai.Client(api_key=self.api_key)
     video_file = None
     try:
       video_file = client.files.upload(file=upload_path)
       while video_file.state and video_file.state.name == "PROCESSING":
+        if progress_callback:
+          progress_callback("Coach is reviewing video...")
         time.sleep(2)
         video_file = client.files.get(name=video_file.name)
 
@@ -700,6 +710,9 @@ visual context and describe only what is visible."""
         raise RuntimeError(
             f"Gemini video processing failed: {video_file.state.name}"
         )
+
+      if progress_callback:
+        progress_callback("Coach is writing feedback...")
 
       video_part = types.Part.from_uri(
           file_uri=video_file.uri,
@@ -717,7 +730,8 @@ visual context and describe only what is visible."""
         if text:
           yield text
     finally:
-      if reel_path and os.path.exists(reel_path):
+      # Only delete reel if we created it (not pre-created)
+      if reel_path and os.path.exists(reel_path) and not os.path.samefile(reel_path, video_path):
         os.unlink(reel_path)
       if video_file is not None and video_file.name:
         try:
