@@ -539,6 +539,28 @@ def _status_job_fragment(section, job_key, idle_label, running_caption):
 
 
 @st.fragment(run_every=1)
+def _report_status_fragment(job_key):
+  """Live progress of the coach report generation job."""
+  status, job = _job_state("report", job_key)
+  if status is None:
+    # Not started yet - show waiting state
+    st.status("Your coach is thinking and will provide feedback here...", expanded=True, state="running")
+    return
+  if status == "running":
+    elapsed = int(time.time() - job["started"])
+    progress_msg = job.get("progress") or "Your coach is thinking and will provide feedback here..."
+    st.status(progress_msg, expanded=True, state="running").caption(
+        f"({elapsed} s elapsed)"
+    )
+  elif status == "error":
+    st.status(job.get("error_message", "Report generation failed"), expanded=True, state="error")
+  elif status == "complete":
+    st.rerun(scope="app")
+  elif status != "running":
+    st.rerun(scope="app")
+
+
+@st.fragment(run_every=1)
 def _text_job_fragment(section, job_key, running_caption):
   """Live view of a streaming background job: the text written so far."""
   status, job = _job_state(section, job_key)
@@ -1447,12 +1469,6 @@ if video_path is not None:
           and player_choice
           and str(player_choice).startswith("Player ")
       ):
-        st.caption(
-            f"{player_choice} was followed for "
-            f"{int(round(tracking_stats['coverage_ratio'] * 100))}% of the "
-            "analyzed frames. The coach only describes that player; moments "
-            "where they could not be seen were skipped."
-        )
         set_identity = tracking_stats.get("set_identity") or {}
         guessed = [
             str(set_id)
@@ -1525,14 +1541,9 @@ if video_path is not None:
           st.session_state["_feedback_attempted_key"] = feedback_key
           start_report_job()
           report_status = "running"
-        if report_status == "running":
-          _text_job_fragment(
-              "report",
-              feedback_key,
-              "Your coach is thinking and will provide feedback here — "
-              "you can chat with them in the right panel meanwhile.",
-          )
-        else:
+        # Show report status fragment when LLM is ready
+        _report_status_fragment(feedback_key)
+        if report_status == "error":
           if report_status == "error":
             st.error(report_job["error_message"])
             with st.expander("Technical details"):
