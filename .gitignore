@@ -44,3 +44,7 @@ env/
 
 # OS
 Thumbs.db
+
+# Project docs (not for distribution)
+AGENTS.md
+DESIGN.md

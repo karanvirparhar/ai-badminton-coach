@@ -5,8 +5,8 @@ consecutive frames to locate the shuttle in each frame, then derives
 rally-level shuttle telemetry (visibility, estimated shots, speeds) for the
 coaching prompts.
 
-The InpaintNet rectification stage of TrackNetV3 is intentionally deferred;
-see DESIGN.md.
+The InpaintNet rectification stage of TrackNetV3 is intentionally deferred for
+future work.
 """
 
 import math

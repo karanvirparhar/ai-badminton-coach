@@ -5,8 +5,7 @@ reference implementation of "TrackNetV3: Enhancing ShuttleCock Tracking with
 Augmentations and Trajectory Rectification" (Chen et al., 2023).
 
 Only the TrackNet trajectory-prediction network is kept here. The InpaintNet
-rectification stage is intentionally deferred; see DESIGN.md for the planned
-follow-up.
+rectification stage is intentionally deferred for future work.
 """
 
 import torch

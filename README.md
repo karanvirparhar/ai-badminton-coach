@@ -44,7 +44,7 @@ app.py  ──►  video_cleanup (finds where the match starts/ends, skips warm-
     └──►  coach (asks the AI for feedback, and chats about it)
 ```
 
-Curious about the details? `DESIGN.md` explains the full design.
+
 
 ## What you need
 
@@ -183,5 +183,4 @@ You can use a smaller model and configure it in the app's sidebar.
 - `shuttle_tracking.py` — follows the shuttle with TrackNet
 - `tracknet_model.py` — the TrackNet network, from the TrackNetV3 project (MIT license)
 - `coach.py` — writes the prompts and talks to the AI
-- `DESIGN.md` — detailed design notes for developers
 - `requirements.txt` — the Python packages the app needs
