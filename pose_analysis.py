@@ -2,8 +2,9 @@
 
 PoseAnalyzer shares the same frame-processing and angle calculations between
 practice clips and match rallies. Pose estimation runs on every frame in each
-segment; player tracking (following a chosen player across court-end swaps)
-is handled separately by CourtSpaceTracker in court_tracker.py.
+segment; match-mode player tracking (following the chosen player through the
+rallies) is the stage pipeline's job — ``pipeline.perform_match_analysis``
+leading into ``player_tracking``.
 """
 
 import os
@@ -35,9 +36,9 @@ class PoseAnalyzer:
 
     `segments` is a list of {start_frame, end_frame} dicts. When None, the
     whole video is treated as one segment. Pose estimation runs on every
-    frame in each segment; no player tracking is performed here — tracking
-    is handled by CourtSpaceTracker (court_tracker.py) which follows a
-    chosen player in court space across court-end swaps.
+    frame in each segment; no player tracking is performed here — match-mode
+    tracking of the chosen player through the rallies is the stage
+    pipeline's job (``pipeline.perform_match_analysis``).
 
     `frame_stride` skips pose detection on intervening frames (default 1 —
     see the note below). Analysis requires dense frames: the impact estimate

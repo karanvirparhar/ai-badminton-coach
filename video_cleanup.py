@@ -165,8 +165,9 @@ def clip_rallies_to_window(rallies, start_frame, end_frame, fps):
   (frame indices stay on the original timeline — the annotated video, the
   coach prompts, and chat timestamps all refer to the recording the student
   watched). Kept rallies are renumbered from 1, since downstream maps key
-  on ``rally_id``. Rally ``set_id`` annotations are dropped: they belong to
-  the un-clipped grouping and are recomputed by ``group_rallies_into_sets``.
+  on ``rally_id``. Rally ``set_id`` annotations are dropped: the stage
+  pipeline (Stage 4) numbers rallies itself, and the legacy set grouping
+  is gone.
   """
   fps = float(fps) if fps and fps > 0 else 30.0
   kept = []

@@ -101,23 +101,76 @@ You can chat **as soon as the video data is extracted, before generating the ful
 
 The coach remembers the whole conversation for the video + player you analyzed. Loading a different video (or picking a different player) starts a fresh chat.
 
-## Optional: shuttle tracking
+## Model files required
 
-Shuttle tracking uses a free research model called TrackNetV3. It is optional — the app works fine without it.
+The app needs a few model files to run. These are not included in the repo (too large for git), so you'll need to download them once and place them in the correct folders.
 
-1. Install PyTorch:
+### 1. YOLOv8-Pose (player detection) — REQUIRED
+
+Required for player detection and pose estimation in all modes.
+
+**File:** `yolov8n-pose.pt`  
+**Source:** [Ultralytics releases](https://github.com/ultralytics/assets/releases/download/v8.4.0/yolov8n-pose.pt)  
+**Location:** `models/yolov8n-pose.pt`
 
 ```bash
-python -m pip install --no-compile "torch>=2.0"
+mkdir -p models
+curl -L -o models/yolov8n-pose.pt https://github.com/ultralytics/assets/releases/download/v8.4.0/yolov8n-pose.pt
 ```
 
-2. Download `TrackNetV3_ckpts.zip` from the [TrackNetV3 project](https://github.com/qaz812345/TrackNetV3) (the "checkpoints" link in its README). Unzip it and put `TrackNet_best.pt` into a folder called `models/`:
+### 2. TrackNetV3 (shuttle tracking) — REQUIRED
+
+Required for shuttle tracking (speeds, contact height, shot classification). The app needs this for full match analysis.
+
+**File:** `TrackNet_best.pt`  
+**Source:** [TrackNetV3 project](https://github.com/qaz812345/TrackNetV3) → "TrackNetV3_ckpts.zip" (checkpoints link in README)  
+**Location:** `models/TrackNet_best.pt`
+
+```bash
+# After downloading and unzipping TrackNetV3_ckpts.zip:
+mkdir -p models
+mv TrackNet_best.pt models/
+```
+
+---
+
+### Quick setup — download required files
+
+```bash
+mkdir -p models
+cd models
+
+# YOLOv8-Pose (required)
+curl -L -o yolov8n-pose.pt https://github.com/ultralytics/assets/releases/download/v8.4.0/yolov8n-pose.pt
+
+# TrackNet (required for shuttle tracking)
+# Download manually from: https://github.com/qaz812345/TrackNetV3
+# Unzip and move TrackNet_best.pt here
+```
+
+### File structure after setup
 
 ```
-models/TrackNet_best.pt
+your-project/
+├── models/
+│   ├── yolov8n-pose.pt       # required
+│   └── TrackNet_best.pt      # required for shuttle tracking
+├── app.py
+├── requirements.txt
+└── ...
 ```
 
-That's it! When the app finds the model file, the sidebar will say shuttle tracking is on.
+---
+
+### 5. Ollama model (for coaching)
+
+If using Ollama (local LLM), pull the default coaching model:
+
+```bash
+ollama pull gemma4:31b
+```
+
+You can use a smaller model and configure it in the app's sidebar.
 
 ## Project files
 

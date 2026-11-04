@@ -111,8 +111,9 @@ question; describe only what is visible in them."""
     prompt += (
         "\n\nThe attached images are frames sampled from the rallies in "
         f"match order. Their rallies and timestamps are: {frame_notes}. "
-        "Each rally contributes frames around its estimated moment of peak "
-        "effort (preparation, contact, follow-through) where available. "
+        "Each frame shows a key coaching moment — shuttle contact, the "
+        "shuttle dropping (a missed pickup), or near-side play — where "
+        "the analysis found one. "
         "Frames are sparse samples, not continuous footage; use them as "
         "visual context rather than as proof of shuttle contact or "
         "placement."
@@ -149,7 +150,11 @@ question; describe only what is visible in them."""
           video_path,
           self.build_match_prompt(match_telemetry),
           self.MATCH_SYSTEM_INSTRUCTION,
-          rallies=match_telemetry.get("rally_breakdown"),
+          # Stage 4.5's prioritized runs when present, else rally spans.
+          rallies=(
+              self._prioritized_reel_segments(match_telemetry)
+              or match_telemetry.get("rally_breakdown")
+          ),
       )
     raise ValueError(f"Unsupported coaching provider: {self.backend}")
 
@@ -184,7 +189,11 @@ question; describe only what is visible in them."""
           video_path,
           self.build_match_prompt(match_telemetry),
           self.MATCH_SYSTEM_INSTRUCTION,
-          rallies=match_telemetry.get("rally_breakdown"),
+          # Stage 4.5's prioritized runs when present, else rally spans.
+          rallies=(
+              self._prioritized_reel_segments(match_telemetry)
+              or match_telemetry.get("rally_breakdown")
+          ),
       )
       return
     raise ValueError(f"Unsupported coaching provider: {self.backend}")
@@ -236,6 +245,7 @@ question; describe only what is visible in them."""
         + "The telemetry you measured during the analysis (pose, and "
         "shuttle tracking where available):\n"
         + json.dumps(telemetry)
+        + CoachConsultation.watched_player_anchor(telemetry)
     )
 
   @staticmethod
@@ -508,15 +518,50 @@ pixel-space proxy for power transfer at contact, valid for within-video
 comparison only. Weigh the feedback by ``evidence_quality``."""
 
   @staticmethod
+  def watched_player_anchor(match_telemetry):
+    """One paragraph telling the coach who feedback is addressed to.
+
+    Present when the telemetry came from the pick-a-player pipeline (the
+    ``watched_player`` block) or carries the legacy picker label.
+    """
+    watched = (match_telemetry or {}).get("watched_player") or {}
+    label = watched.get("label") or (match_telemetry or {}).get(
+        "match_metadata", {}
+    ).get("tracked_player_label")
+    if not label:
+      return ""
+    return (
+        f"\n\nWATCHED PLAYER: The student picked this player in the UI "
+        f"(telemetry label {label!r}; the 'Player' chip in the "
+        "annotated video is them). Rally rows and "
+        "biomechanics below describe this player; address them as 'you', "
+        "and treat any opponent column as the other player. Rows with a "
+        "low labels_verified_ratio are uncertain — do not over-claim "
+        "from them."
+    )
+
+  @staticmethod
   def build_match_prompt(match_telemetry):
     sets_detected = match_telemetry.get("match_metadata", {}).get(
         "total_sets_detected"
     )
     if not sets_detected:
       sets_detected = "an unknown number of"
+    watched_anchor = CoachConsultation.watched_player_anchor(match_telemetry)
+    reading_guide = match_telemetry.get("reading_guide") or ""
+    guide_block = f"\n\n{reading_guide}" if reading_guide else ""
+    # The prioritized-frames block is a frame-index transport for the
+    # samplers, not coach-readable evidence (the coach sees the sampled
+    # images); keep it out of the prompt dump.
+    prompt_pack = {
+        key: value
+        for key, value in match_telemetry.items()
+        if key != "prioritized_frames"
+    }
     return f"""Here is the raw match telemetry JSON extracted from my match
 (which includes {sets_detected} detected sets):
-{json.dumps(match_telemetry, indent=2)}
+{watched_anchor}{guide_block}
+{json.dumps(prompt_pack)}
 
 Please write an engaging, high-impact post-match coaching report using the
 following structure:
@@ -812,6 +857,91 @@ visual context and describe only what is visible."""
     return sampled_frames
 
   @staticmethod
+  def _rally_id_for_frame(rally_rows, frame_index):
+    """Rally id whose span contains the frame (nearest span otherwise)."""
+    best_id = None
+    best_distance = None
+    for row in rally_rows:
+      start_frame = row.get("start_frame")
+      end_frame = row.get("end_frame")
+      if start_frame is None or end_frame is None:
+        continue
+      if int(start_frame) <= frame_index <= int(end_frame):
+        return row.get("rally_id")
+      distance = min(
+          abs(frame_index - int(start_frame)),
+          abs(frame_index - int(end_frame)),
+      )
+      if best_distance is None or distance < best_distance:
+        best_distance = distance
+        best_id = row.get("rally_id")
+    return best_id
+
+  @staticmethod
+  def _select_prioritized_report_frames(
+      match_telemetry, prioritized, total_frames, max_frames
+  ):
+    """(rally_id, frame_index) pairs drawn from the Stage 4.5 set.
+
+    Contact frames fill the budget first, then drop frames, then
+    near-side frames; each category is spread evenly across the match so
+    a tight budget still sees the whole arc. The selector emits
+    disjoint categories, but frames are deduped defensively anyway.
+    """
+    rally_rows = (match_telemetry or {}).get("rally_breakdown") or []
+    wanted = []
+    seen = set()
+    remaining = int(max_frames)
+    for category in ("contact", "drop", "near_side"):
+      if remaining <= 0:
+        break
+      candidates = sorted({
+          int(frame_index)
+          for frame_index in (prioritized.get(category) or [])
+          if 0 <= int(frame_index) < total_frames
+      })
+      if not candidates:
+        continue
+      if len(candidates) > remaining:
+        positions = np.linspace(0, len(candidates) - 1, remaining)
+        candidates = [
+            candidates[int(round(position))] for position in positions
+        ]
+      for frame_index in candidates:
+        if frame_index in seen:
+          continue
+        seen.add(frame_index)
+        wanted.append((
+            CoachConsultation._rally_id_for_frame(rally_rows, frame_index),
+            frame_index,
+        ))
+        remaining -= 1
+        if remaining <= 0:
+          break
+    return wanted
+
+  @staticmethod
+  def _prioritized_reel_segments(match_telemetry, max_gap=15):
+    """Rally-style segment dicts from the Stage 4.5 prioritized frames.
+
+    The Gemini highlight reel renders these runs instead of whole rally
+    spans, so the uploaded video carries only the coaching-relevant
+    moments (shuttle contact, drops, near-side play). Empty when the
+    telemetry has no prioritized block; callers fall back to the rally
+    spans.
+    """
+    prioritized = (match_telemetry or {}).get("prioritized_frames") or {}
+    frames = prioritized.get("frames") or []
+    if not frames:
+      return []
+    from frame_prioritization import runs_from_frames
+
+    return [
+        {"start_frame": start, "end_frame": end}
+        for start, end in runs_from_frames(frames, max_gap)
+    ]
+
+  @staticmethod
   def _prioritize_rallies(rallies):
     """Order rally tuples for frame sampling.
 
@@ -842,8 +972,11 @@ visual context and describe only what is visible."""
   ):
     """Sample impact-anchored frames from each rally for the Ollama report.
 
-    Every selected rally contributes its estimated impact frame plus the
-    moments just before (preparation) and after (follow-through) it, so each
+    When the telemetry carries Stage 4.5's prioritized frame set, the
+    report samples from it instead: shuttle-contact windows first, then
+    shuttle-drop windows, then near-side frames, each spread across the
+    match. Otherwise every selected rally contributes its estimated
+    impact frame plus the moment just before it (preparation), so each
     image shows a coaching-relevant pose instead of an arbitrary instant.
     When the frame budget is tight, rallies are prioritized: first three,
     last three, then the longest remaining. Frames are returned in
@@ -870,41 +1003,50 @@ visual context and describe only what is visible."""
         rallies.append((rally, start_frame, end_frame))
 
     wanted = []
-    if rallies:
-      prep_offset = max(1, round(prep_window_sec * fps))
-      follow_offset = max(1, round(follow_window_sec * fps))
-      for rally, start_frame, end_frame in CoachConsultation._prioritize_rallies(
-          rallies
-      ):
-        impact_frame = rally.get("impact_frame")
-        if impact_frame is None or not (
-            start_frame <= int(impact_frame) <= end_frame
-        ):
-          impact_frame = (start_frame + end_frame) // 2
+    prioritized = (match_telemetry or {}).get("prioritized_frames") or {}
+    if prioritized.get("frames"):
+      # Stage 4.5 picked the coaching-relevant frames (shuttle contact,
+      # shuttle drops, near-side play); sample the report from that set.
+      wanted = CoachConsultation._select_prioritized_report_frames(
+          match_telemetry, prioritized, total_frames, max_frames
+      )
 
-        # Budget priority within a rally: impact first, then preparation,
-        # so a truncated group still shows the key moment. Follow-through
-        # frame removed to reduce frame count per rally from 3 to 2.
-        candidates = [
-            int(impact_frame),
-            max(start_frame, int(impact_frame) - prep_offset),
-        ]
-        seen = set()
-        for frame_index in candidates:
+    if not wanted:
+      if rallies:
+        prep_offset = max(1, round(prep_window_sec * fps))
+        follow_offset = max(1, round(follow_window_sec * fps))
+        for rally, start_frame, end_frame in (
+            CoachConsultation._prioritize_rallies(rallies)
+        ):
+          impact_frame = rally.get("impact_frame")
+          if impact_frame is None or not (
+              start_frame <= int(impact_frame) <= end_frame
+          ):
+            impact_frame = (start_frame + end_frame) // 2
+
+          # Budget priority within a rally: impact first, then preparation,
+          # so a truncated group still shows the key moment. Follow-through
+          # frame removed to reduce frame count per rally from 3 to 2.
+          candidates = [
+              int(impact_frame),
+              max(start_frame, int(impact_frame) - prep_offset),
+          ]
+          seen = set()
+          for frame_index in candidates:
+            if len(wanted) >= max_frames:
+              break
+            if frame_index not in seen:
+              seen.add(frame_index)
+              wanted.append((rally.get("rally_id"), frame_index))
           if len(wanted) >= max_frames:
             break
-          if frame_index not in seen:
-            seen.add(frame_index)
-            wanted.append((rally.get("rally_id"), frame_index))
-        if len(wanted) >= max_frames:
-          break
-    else:
-      wanted = [
-          (None, int(frame_index))
-          for frame_index in np.linspace(
-              0, total_frames - 1, num=min(12, total_frames), dtype=int
-          )
-      ]
+      else:
+        wanted = [
+            (None, int(frame_index))
+            for frame_index in np.linspace(
+                0, total_frames - 1, num=min(12, total_frames), dtype=int
+            )
+        ]
 
     sampled_frames = []
     try:

@@ -20,10 +20,9 @@ import streamlit as st
 from coach import CoachConsultation
 from match_analysis import (
     annotate_match_video,
-    process_full_match,
     segment_match_rallies,
 )
-from player_tracking import extend_scan_with_serve_moments, find_player_candidates
+from player_identity import extend_scan_with_serve_moments, find_player_candidates
 from pose_analysis import PoseAnalyzer
 from shuttle_tracking import ShuttleTracker, compact_summary, contact_metrics
 from video_cleanup import clip_rallies_to_window, format_clock
@@ -316,6 +315,8 @@ def render_player_picker(video_path, scan):
       )
     return None, None, picker_side, None, None, None
 
+  # Display as "Player A" / "Player B" for the picker UI
+  # (internal labels are "A"/"B"; telemetry maps to "Player"/"Opponent")
   options = [f"Player {person['label']}" for person in persons]
   seeds = {}
   image_columns = list(picker_image_col.columns(len(persons)))
@@ -580,57 +581,100 @@ _CHAT_ERROR = (
 _ANNOTATION_ERROR = "We couldn't create the annotated video."
 
 
+def _run_new_pipeline(video_path, player_record, opponent_record,
+                      frame_bounds, progress=None):
+  """Analyze the full match with the stage pipeline (Stages 1-4).
+
+  The picker's chosen player seeds tracking label A, so the returned
+  telemetry — rally rows, shuttle shot events, movement aggregates —
+  describes that player. Keeps legacy fallback semantics: raises
+  JobFailure when no rally activity was found, and returns the app job
+  triple ``(telemetry, rallies, player_frames)`` where ``player_frames``
+  is the per-rally identity map for the annotation pass (None when no
+  identity evidence exists, e.g. tracking labelled no one).
+
+  Runs the MLLM-optimized single-player coach config validated
+  end-to-end on the full match (tests/test_single_player_mllm.py):
+  strided low-res detection across 4 workers, no homography precompute
+  (Stage 2 reuses frames it decodes anyway), and a shuttle budget whose
+  fair shares fund the opening AND the closing rallies (TrackNet runs
+  under the shared MPS lock; whatever the budget leaves falls back to
+  pose-based stroke evidence).
+  """
+  from pipeline import perform_match_analysis, PipelineConfig, ShuttleConfig
+  from coach_telemetry import build_coach_telemetry
+
+  config = PipelineConfig(
+      player_stride=10,
+      player_target_imgsz=320,
+      player_max_workers=4,
+      player_batch_size=16,
+      homography_precompute=False,
+      play_span_stride=16,
+      shuttle_config=ShuttleConfig(max_tracked_frames=3000),
+  )
+  stage4 = perform_match_analysis(
+      video_path,
+      frame_bounds=frame_bounds,
+      player_seed=player_record,
+      opponent_seed=opponent_record,
+      shuttle_tracker=get_shuttle_tracker(),
+      config=config,
+      progress=progress,
+  )
+  pack = build_coach_telemetry(
+      stage4,
+      video_path=video_path,
+      frame_bounds=frame_bounds,
+      player_record=player_record,
+      opponent_record=opponent_record,
+  )
+  if pack is None:
+    raise JobFailure(
+        "We couldn't find clear rally activity. Try a video with the "
+        "court and players in view." + _picker_hint(
+            (player_record or {}).get("bbox_norm")
+        )
+    )
+  return pack
+
+
 def _run_extraction_worker(job, video_path, mode, player_record,
-                           opponent_record, detected_rallies=None,
-                           frame_stride=2, frame_bounds=None):
+                           opponent_record, frame_bounds=None):
   """Extract telemetry for one video in a background thread.
 
-  ``player_record`` is the picker snapshot of the player to follow; the
-  chosen player's seeds (bbox, shirt, proportions, OSNet embedding) come
-  from it. ``opponent_record`` is the second snapshot — both seed the
-  DualIdentityLabeler, so the Player A / Player B identity recorded for
-  the annotation pass matches the people the student saw and picked.
-
-  ``frame_bounds`` is the cleanup step's match window: with it the rally
-  segmentation results, court-homography probes, and shuttle background
-  estimation all stay inside the actual match; without it (practice mode,
-  or the student's choice to skip trimming) the analysis covers the whole
-  video as before.
+  Full Match mode runs the stage pipeline (``perform_match_analysis``):
+  the picker's chosen player snapshot seeds the single-player coach
+  tracking (near-side player, ReID-verified), and the pipeline
+  re-segments rallies inside ``frame_bounds`` — the cleanup step's match
+  window — itself. Without ``frame_bounds`` (practice mode, or the
+  student's choice to skip trimming) the analysis covers the whole video.
   """
   chosen_player = player_record or {}
   player_bbox = chosen_player.get("bbox_norm")
-  player_appearance = chosen_player.get("appearance")
-  player_proportions = chosen_player.get("proportions")
-  player_embedding = chosen_player.get("embedding")
   try:
     if mode == "Full Match":
       job["progress"] = "Looking at your rallies and movement..."
-      # `detected_rallies` comes from the window read: the segmentation
-      # that ran inside the confirmed window (the picker's serve
-      # extension rode the same job) — the extraction reuses it instead
-      # of paying for another pass. They are already clipped to the
-      # window.
-      match_result = process_full_match(
-          video_path,
-          detected_rallies=detected_rallies,
-          shuttle_tracker=get_shuttle_tracker(),
-          player_bbox=player_bbox,
-          player_appearance=player_appearance,
-          player_proportions=player_proportions,
-          player_embedding=player_embedding,
-          player_record=player_record,
-          opponent_record=opponent_record,
-          frame_stride=2,
-          frame_bounds=frame_bounds,
-      )
-      if match_result is None:
-        raise JobFailure(
-            "We couldn't find clear rally activity. Try a video with the "
-            "court and players in view." + _picker_hint(player_bbox)
+      # The stage pipeline (pipeline.py, Stages 1-4) is the only match
+      # engine: it runs the MLLM-optimized single-player coach config
+      # (see _run_new_pipeline) — strided low-res detection over the play
+      # spans, ReID-verified chosen player, and coach-facing Stage 4
+      # tactical features. The picker's chosen player seeds label A, so
+      # all rally rows describe that person; without a pick the near-side
+      # player is auto-chosen. Progress strings surface in the app while
+      # the stages run.
+      try:
+        match_pack = _run_new_pipeline(
+            video_path, player_record, opponent_record, frame_bounds,
+            progress=lambda text: job.__setitem__("progress", text),
         )
-      # `player_frames` is the recorded identity map the annotation job
-      # renders later — no video is written during analysis.
-      telemetry, _, rallies, player_frames = match_result
+      except JobFailure:
+        raise
+      except Exception as pipeline_error:
+        raise JobFailure(
+            _EXTRACT_ERROR, str(pipeline_error)
+        ) from pipeline_error
+      telemetry, rallies, player_frames = match_pack
     else:
       player_frames = None
       job["progress"] = "Reviewing your movement and technique..."
@@ -695,35 +739,54 @@ def _run_extraction_worker(job, video_path, mode, player_record,
   job["player_frames"] = player_frames
 
 
-def _run_window_read_worker(job, video_path, start_frame, end_frame):
-  """Read the matches inside the student's confirmed window, in a thread.
+def _segment_rallies_in_window(video_path, start_frame, end_frame):
+  """Rally spans inside the confirmed window (dense motion decode; lazy).
 
-  Three things ride one background pass so the page never blocks on them:
-  the dense rally segmentation decodes every frame OF THE WINDOW (measured
-  52 s for a 17-minute match; `grab()` alone is 40 s — no stride helps,
-  every frame of an mp4 must be decoded to reach the next one; bounding it
-  to the confirmed window cuts that cost one-for-one with the trim), the
-  player identification samples the same range, and the serve extension
-  (only when even sampling found fewer than two figures) resolves a
-  second player from serve moments inside the rallies it just found.
+  The stage pipeline segments rallies itself — play spans in Stage 1.5 and
+  rally rows in Stage 4 — so the app no longer decodes the window a second
+  time just to have rally boundaries. Only the paths the pipeline does not
+  replace ask for this: the serve-moment fallback of the player scan and
+  the legacy extraction engine. Bounded to the window, so the decode costs
+  one-for-one with the trim.
+  """
+  capture = cv2.VideoCapture(video_path)
+  fps = capture.get(cv2.CAP_PROP_FPS) or 30
+  capture.release()
+  rallies = segment_match_rallies(
+      video_path, frame_bounds=(start_frame, end_frame)
+  )
+  return clip_rallies_to_window(rallies, start_frame, end_frame, fps)
+
+
+def _run_window_read_worker(job, video_path, start_frame, end_frame):
+  """Read the student's confirmed window, in a thread.
+
+  What the page waits for is the player identification: a 14-frame YOLO
+  sample plus one OSNet batch — seconds, not minutes. Rally segmentation
+  is NOT part of the read anymore: it decoded every window frame (~52 s
+  for a 17-minute match) to duplicate work the stage pipeline does again
+  inside the extraction (play spans, Stage 4 rally rows). The rally spans
+  are computed lazily only where they are consumed — the serve-moment
+  fallback (scan found fewer than two figures) and the legacy extraction
+  engine — via `_segment_rallies_in_window`.
   """
   try:
     capture = cv2.VideoCapture(video_path)
     fps = capture.get(cv2.CAP_PROP_FPS) or 30
     total_frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
     capture.release()
-    rallies = segment_match_rallies(
-        video_path, frame_bounds=(start_frame, end_frame)
-    )
-    # The segmentation already stops at the window edges; the clip makes
-    # those edges exact (a rally running into them keeps its in-window
-    # part) and renumbers the kept rallies.
-    rallies = clip_rallies_to_window(rallies, start_frame, end_frame, fps)
     scan = find_player_candidates(
         video_path, frame_bounds=(start_frame, end_frame)
     )
-    if scan and len(scan.get("persons") or []) < 2 and rallies:
-      scan = extend_scan_with_serve_moments(video_path, scan, rallies)
+    rallies = []
+    if scan and len(scan.get("persons") or []) < 2:
+      # Rare fallback: the scan never found two figures (some camera
+      # framings never show both players at once). Resolve the second
+      # player from serve moments — the one step that needs rally spans,
+      # so the dense motion decode pays its cost only here.
+      rallies = _segment_rallies_in_window(video_path, start_frame, end_frame)
+      if rallies:
+        scan = extend_scan_with_serve_moments(video_path, scan, rallies)
   except Exception as error:
     raise JobFailure(_PREPARE_ERROR, str(error)) from error
   job["result"] = {
@@ -837,19 +900,24 @@ def _run_chat_worker(job, backend, analysis_model, api_key, ollama_base_url,
 
 
 def _run_annotation_worker(job, video_path, segments, player_bbox,
-                           player_frames=None):
+                           player_frames=None, prioritized_frames=None):
   """Write the annotated video in a background thread.
 
   Match mode renders from the extraction's recorded identity map — the
   same DualIdentityLabeler Player A / Player B labels the metrics belong
-  to — with no second inference pass. Practice mode (or a match where no
-  identity was recorded, e.g. the picker found no players) keeps the
-  original MediaPipe pass.
+  to — with no second inference pass. When the extraction produced a
+  prioritized frame set (Stage 4.5), only those coaching moments are
+  rendered instead of every rally cadence frame. Practice mode (or a
+  match where no identity was recorded, e.g. the picker found no
+  players) keeps the original MediaPipe pass.
   """
   try:
     if player_frames:
+      if isinstance(prioritized_frames, dict):
+        prioritized_frames = prioritized_frames.get("frames") or None
       annotated_path = annotate_match_video(
-          video_path, segments or [], player_frames
+          video_path, segments or [], player_frames,
+          prioritized_frames=prioritized_frames,
       )
       if annotated_path is None:
         raise JobFailure(
@@ -1012,13 +1080,10 @@ if video_path is not None:
   # The boundary step is INSTANT (a header read): the student sets the
   # window first, and the match read then decodes exactly that range in a
   # background job — trimming the recording's head cuts the read's decode
-  # one-for-one. The read carries the three things the picker and the
-  # extraction need: the rallies segmented inside the window, the player
-  # identification over the same frames, and the serve extension (only
-  # when even sampling found fewer than two figures). It is keyed by the
-  # confirmed window in the process-global job store, so unchanged
-  # boundaries reload for free.
-  picker_rallies = []
+  # one-for-one. The read carries the player identification (and rally
+  # spans only for the rare serve-moment fallback of the picker). It is
+  # keyed by the confirmed window in the process-global job store, so
+  # unchanged boundaries reload for free.
   match_window = None
   if classification["mode"] == "Full Match":
     match_window = render_match_window_control(
@@ -1047,7 +1112,6 @@ if video_path is not None:
       )
       st.stop()
     scan = scan_result["scan"]
-    picker_rallies = scan_result["rallies"]
   else:
     # Practice clips have no window step: the inline identification scan
     # (session-cached per video) serves the picker directly.
@@ -1259,12 +1323,19 @@ if video_path is not None:
         recorded_frames = (
             extraction_record.get("player_frames") or None
         )
+        prioritized_frames = (
+            (extraction_record.get("telemetry") or {}).get(
+                "prioritized_frames"
+            )
+            or None
+        )
         _start_job(
             "annotation",
             extraction_key,
             lambda job: _run_annotation_worker(
                 job, video_path, segments, player_bbox,
                 player_frames=recorded_frames,
+                prioritized_frames=prioritized_frames,
             ),
             _ANNOTATION_ERROR,
             progress="Creating your annotated video...",
@@ -1326,8 +1397,6 @@ if video_path is not None:
           lambda job: _run_extraction_worker(
               job, video_path, classification["mode"], chosen_record,
               opponent_record,
-              detected_rallies=picker_rallies,
-              frame_stride=2,
               frame_bounds=(
                   (match_window["start_frame"], match_window["end_frame"])
                   if match_window is not None
