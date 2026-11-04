@@ -2,17 +2,18 @@
 Coach-facing telemetry builder (pipeline -> MLLM).
 
 Turns the Stage 4 ``Stage4Output`` into the single JSON the coach LLM reads,
-centered on the CHOSEN player: identity block, per-rally rows with shot
-events / opponent snapshots, shuttle analysis, and the
-quality + honesty blocks that keep the coach from over-claiming. Also
-produces the rally list for reel/chat frame sampling and the per-rally
-identity map the annotation pass renders (numpy arrays, never sent to a
-model).
+centered on the CHOSEN player: identity block, technique aggregates (form
+across the session and its thirds), situational splits by exchange length,
+the shuttle shot inventory, prioritized key moments, and the quality +
+honesty blocks that keep the coach from over-claiming. Also produces the
+activity window list for reel/frame sampling and the per-rally identity map
+the annotation pass renders (numpy arrays, never sent to a model).
 
-Legacy app consumers (coach rally timing, chat timestamp parsing) keep
-working: the dict preserves the ``match_metadata``/``clip_metadata``/
-``rally_breakdown`` row keys those helpers read, upgraded rather than
-restructured.
+Rallies and sets stay internal: Stage 4 still segments activity and Stage
+4.5 uses its anchors, but the coach pack carries only derived facts — no
+rally rows, no rally/set ids or counts. ``activity_windows`` and
+``prioritized_frames`` ride the pack purely as internal transports for the
+samplers; ``build_match_prompt`` strips both from its JSON dump.
 """
 
 import math
@@ -118,6 +119,8 @@ def _build_identity_frames(
     - ``elbow``          f32   [N] NaN when no metric
     """
     # Use consolidated labels from track_id_to_label (matches telemetry)
+    if stage3_output is None:
+        return None
     track_id_to_label = stage3_output.track_id_to_label or {}
     tracks = stage3_output.tracks
     
@@ -342,7 +345,7 @@ def _watched_player_block(
         "picked_from_ui": bool(player_record),
         "selection_note": (
             "Player picked in the UI; telemetry and feedback follow that "
-            "player through rallies and court-end swaps."
+            "player throughout the session and across court-end swaps."
             if player_record
             else "Watched player auto-selected from the near side (no UI "
             "pick); telemetry and feedback follow the near-side player."
@@ -371,7 +374,7 @@ def _watched_player_block(
                 round(v, 2) for v in observed_base
             ]
 
-    # Biomechanics trend across rallies, when pose evidence existed.
+    # Biomechanics trend across the session, when pose evidence existed.
     elbows = [
         row.avg_elbow_angle
         for row in match_telemetry.rally_breakdown
@@ -380,8 +383,8 @@ def _watched_player_block(
     if elbows:
         split = max(1, len(elbows) // 2)
         watched["elbow_trend_deg"] = {
-            "early_rallies_mean": round(float(np.mean(elbows[:split])), 1),
-            "late_rallies_mean": round(float(np.mean(elbows[-split:])), 1),
+            "early_phase_mean": round(float(np.mean(elbows[:split])), 1),
+            "late_phase_mean": round(float(np.mean(elbows[-split:])), 1),
         }
     return watched, watched_track, internal_label
 
@@ -406,8 +409,8 @@ def _opponent_block(
         "avg_speed_m_s": data.get("avg_speed_m_s", 0.0),
         "max_speed_m_s": data.get("max_speed_m_s", 0.0),
         "dominant_footwork": data.get("dominant_footwork"),
-        "note": "movement aggregates only; rally rows describe the watched "
-                "player",
+        "note": "movement aggregates only; technique and biomechanics "
+                "describe the watched player",
     }
 
 
@@ -416,50 +419,24 @@ def _opponent_block(
 # ---------------------------------------------------------------------------
 
 
-def _rally_row_dict(row: Any, fps: float) -> Dict[str, Any]:
-    """One rally row for the MLLM/app: legacy names + new detail."""
-    # Map internal labels (A/B) to semantic ones (Player/Opponent)
-    player_label = row.player_label
-    if player_label == "A":
-        player_label = "Player"
-    elif player_label == "B":
-        player_label = "Opponent"
-    return {
-        "rally_id": row.rally_id,
-        "set_id": row.set_id,
-        "start_frame": row.start_frame,
-        "end_frame": row.end_frame,
-        "duration_sec": row.duration_sec,
-        "impact_frame": row.impact_frame,
-        "impact_elbow_angle": row.impact_elbow_angle,
-        "avg_elbow_angle": row.avg_elbow_angle,
-        "avg_torsion_angle": row.avg_torsion_angle,
-        "avg_lunge_knee_angle": row.avg_lunge_knee_angle,
-        "distance_covered_m": row.distance_covered_m,
-        "avg_speed_m_s": row.avg_speed_m_s,
-        "max_speed_m_s": row.max_speed_m_s,
-        "recovery_time_s": row.recovery_time_s,
-        "footwork_pattern": row.footwork_pattern,
-        "stroke_type": row.stroke_type,
-        "estimated_shots": row.estimated_shots,
-        "shuttle_visibility": row.shuttle_visibility,
-        "contact_height_vs_head": row.contact_height_vs_head,
-        "incoming_speed_m_s": row.incoming_speed_m_s,
-        "outgoing_speed_m_s": row.outgoing_speed_m_s,
-        "labels_seen_ratio": row.labels_seen_ratio,
-        "labels_verified_ratio": row.labels_verified_ratio,
-        "player_coverage_ratio": row.player_coverage_ratio,
-        "player_track_id": row.player_track_id,
-        "player_label": player_label,
-        # Seconds are what the coach samples frames with.
-        "start_sec": round(row.start_frame / fps, 2) if fps > 0 else None,
-        "end_sec": round(row.end_frame / fps, 2) if fps > 0 else None,
-        "impact_sec": (
-            round(row.impact_frame / fps, 2)
-            if row.impact_frame is not None and fps > 0 else None
-        ),
-        "detail": row.detail,
-    }
+def _activity_windows(rows: List[Any]) -> List[Dict[str, Any]]:
+    """Internal play-window list for the frame/reel samplers.
+
+    Rides the pack as a transport only (`build_match_prompt` strips it):
+    ``start_frame``/``end_frame``/``impact_frame``/``duration_sec`` per
+    Stage 4 activity window. The old per-rally coach rows are replaced by
+    the technique/situational/shot_inventory blocks; only the samplers and
+    the Gemini reel fallback still need window extents.
+    """
+    return [
+        {
+            "start_frame": row.start_frame,
+            "end_frame": row.end_frame,
+            "impact_frame": row.impact_frame,
+            "duration_sec": row.duration_sec,
+        }
+        for row in rows
+    ]
 
 
 READING_GUIDE = (
@@ -510,8 +487,12 @@ def _time_thirds(rows: List[Any]) -> Tuple[List[Any], List[Any], List[Any]]:
     count = len(ordered)
     if count == 0:
         return [], [], []
-    cut_early = max(1, count // 3)
-    cut_late = max(cut_early, count - count // 3)
+    if count == 1:
+        return ordered, [], []
+    if count == 2:
+        return ordered[:1], [], ordered[1:]
+    cut_early = count // 3
+    cut_late = count - count // 3
     return ordered[:cut_early], ordered[cut_early:cut_late], ordered[cut_late:]
 
 
@@ -657,12 +638,23 @@ def build_coach_telemetry(
     """Package Stage 4 output for the coach MLLM and the app.
 
     Produces a unified payload with exactly what the coach MLLM needs:
-    - Per-rally `detail` (shots, opponent snapshot, court zones)
+    - `technique`: form metrics over the whole session + early/middle/late
+      thirds, with min/max spread (consistency)
+    - `situational`: the same form bucketed by exchange duration
+      (short/medium/long) — form under pressure
+    - `shot_inventory`: every detected shuttle event, chronological
+    - `key_moments`: the moments the sampled/annotated frames come from
+      (shuttle contact, drops, near-side play)
+    - `activity_windows`: internal sampler transport (stripped from the
+      report prompt)
     - Biometrics for both watched player and opponent (full aggregates)
     - Compact shuttle summary (totals + early/late trends)
-    - Macro statistics
-    - Legacy keys for app helpers (match_metadata, clip_metadata, rally_breakdown,
-      minimal player_tracking for coverage_ratio display)
+    - Macro statistics and legacy keys for app helpers (match_metadata,
+      clip_metadata, minimal player_tracking for coverage display)
+
+    Rallies and sets never appear: the coach gets derived facts only, while
+    Stage 4's segmentation stays internal (play filtering, Stage 4.5
+    anchors, identity evidence).
 
     Args:
         stage4: Stage 4 output (MatchTelemetry plus the carried Stage 2/3).
@@ -673,9 +665,11 @@ def build_coach_telemetry(
 
     Returns:
         ``(telemetry_dict, rallies, player_frames)`` — the app job fields —
-        or None when the run produced no rally rows (nothing to coach on).
-        ``player_frames`` is None when no per-frame identity evidence
-        exists (no tracker output, or no labeled rows inside any rally).
+        or None when the run produced no activity rows (nothing to coach
+        on). ``rallies`` is the internal window list (with rally ids for
+        prompt/chat mapping), NOT coach-facing; ``player_frames`` is None
+        when no per-frame identity evidence exists (no tracker output, or
+        no labeled rows inside any rally).
     """
     match_telemetry = stage4.match_telemetry
     rows = match_telemetry.rally_breakdown
@@ -710,14 +704,15 @@ def build_coach_telemetry(
     )
     watched_label = watched_block["label"]
 
-    # Minimal rally list for reel/chat timestamp mapping
+    # Minimal activity-window list returned to the app for reel/chat
+    # timestamp mapping (rally ids stay internal — not coach-facing).
     rallies = [
         {
             "rally_id": row.rally_id,
-            "set_id": row.set_id,
             "start_frame": row.start_frame,
             "end_frame": row.end_frame,
             "duration_sec": row.duration_sec,
+            "impact_frame": row.impact_frame,
         }
         for row in rows
     ]
@@ -780,15 +775,14 @@ def build_coach_telemetry(
     )
     if mean_early is not None and mean_late is not None and len(elbows) > 5:
         macro["fatigue_indicator"] = (
-            "Form degradation observed in late rallies"
-            if mean_late < mean_early else "Stable form throughout match"
+            "Form degraded in the late part of the session"
+            if mean_late < mean_early else "Stable form throughout the session"
         )
-    # Keep only coach-relevant macro keys
+    # Keep only coach-relevant macro keys (no rally/set vocabulary).
     macro_keys = [
         "total_distance_m", "avg_speed_m_s", "max_speed_m_s",
         "total_shots", "avg_shot_speed_m_s", "max_shot_speed_m_s",
-        "avg_rally_duration_s", "fastest_shot", "longest_rally",
-        "total_rallies", "total_sets",
+        "fastest_shot",
         "overall_avg_elbow_angle", "fatigue_indicator",
     ]
     macro = {k: macro.get(k) for k in macro_keys if macro.get(k) is not None}
@@ -799,8 +793,6 @@ def build_coach_telemetry(
             round((analyzed_end + 1 - analyzed_start) / fps / 60, 2)
             if fps else None
         ),
-        "total_rallies_analyzed": len(rows),
-        "total_sets_detected": int(macro.get("total_sets", 1)),
         "tracked_player_label": "Player",
         "tracked_player_bbox_norm": (
             player_record.get("bbox_norm") if player_record else None
@@ -839,13 +831,12 @@ def build_coach_telemetry(
     honesty_limits = list(HONESTY_LIMITS)
     if is_single_player:
         honesty_limits.append(
-            "Single-player tracking: rally rows and "
-            "biomechanics describe the Player only; no Opponent "
-            "movement was recorded.",
+            "Single-player tracking: the telemetry and biomechanics "
+            "describe the Player only; no Opponent movement was recorded."
         )
 
-    # --- rally breakdown with full detail for MLLM -----------------------
-    rally_breakdown = [_rally_row_dict(row, fps) for row in rows]
+    # --- internal window transport for the samplers ----------------------
+    activity_windows = _activity_windows(rows)
 
     # --- compact shuttle summary -----------------------------------------
     shuttle_summary = _compact_shuttle_summary(match_telemetry.shuttle_summary)
@@ -875,52 +866,27 @@ def build_coach_telemetry(
         "match_metadata": match_metadata,
         "clip_metadata": clip_metadata,
         "macro_statistics": macro,
-        "rally_breakdown": rally_breakdown,
+        # Derived fact blocks (no rally/set vocabulary).
+        "technique": _technique_block(rows),
+        "situational": _situational_block(rows),
+        "shot_inventory": _shot_inventory_rows(rows),
+        "key_moments": _key_moments_block(prioritized_block, fps),
         "shuttle_summary": shuttle_summary,
         "player_tracking": player_tracking,
         "reading_guide": READING_GUIDE,
         "honesty_limits": honesty_limits,
+        # Internal transports only — build_match_prompt strips both from
+        # its JSON dump (the coach reads images and derived blocks, not
+        # frame ids).
+        "activity_windows": activity_windows,
         "prioritized_frames": prioritized_block,
     }
     return telemetry, rallies, player_frames
 
 
 # ---------------------------------------------------------------------------
-# Compact telemetry for LLM context (drops heavy detail, keeps coach-useful fields)
+# Compact shuttle summary — totals + early/late trends (no per-shot dump)
 # ---------------------------------------------------------------------------
-
-
-def _compact_rally_row(row: Any, fps: float) -> Dict[str, Any]:
-    """Minimal rally row for coach LLM — drops `detail` block entirely."""
-    player_label = row.player_label
-    if player_label == "A":
-        player_label = "Player"
-    elif player_label == "B":
-        player_label = "Opponent"
-    return {
-        "rally_id": row.rally_id,
-        "set_id": row.set_id,
-        "start_frame": row.start_frame,
-        "end_frame": row.end_frame,
-        "duration_sec": row.duration_sec,
-        "impact_frame": row.impact_frame,
-        "estimated_shots": row.estimated_shots,
-        "stroke_type": row.stroke_type,
-        "footwork_pattern": row.footwork_pattern,
-        "distance_covered_m": row.distance_covered_m,
-        "avg_speed_m_s": row.avg_speed_m_s,
-        "max_speed_m_s": row.max_speed_m_s,
-        "recovery_time_s": row.recovery_time_s,
-        "player_label": player_label,
-        "labels_verified_ratio": row.labels_verified_ratio,
-        "player_coverage_ratio": row.player_coverage_ratio,
-        "start_sec": round(row.start_frame / fps, 2) if fps > 0 else None,
-        "end_sec": round(row.end_frame / fps, 2) if fps > 0 else None,
-        "impact_sec": (
-            round(row.impact_frame / fps, 2)
-            if row.impact_frame is not None and fps > 0 else None
-        ),
-    }
 
 
 def _compact_shuttle_summary(ss: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -960,154 +926,3 @@ def _compact_shuttle_summary(ss: Optional[Dict[str, Any]]) -> Optional[Dict[str,
         "late_avg_contact_height_vs_head": _avg_height(late),
         "fastest_shot_m_s": ss.get("fastest_shot_m_s"),
     }
-
-
-def build_compact_coach_telemetry(
-    stage4: Stage4Output,
-    video_path: Optional[str] = None,
-    frame_bounds: Optional[Tuple[int, int]] = None,
-    player_record: Optional[Dict[str, Any]] = None,
-    opponent_record: Optional[Dict[str, Any]] = None,
-) -> Optional[Dict[str, Any]]:
-    """
-    Build a compact telemetry payload for the coach LLM.
-
-    Drops: per-rally `detail` (shots/opponent/court_zones),
-           `player_tracking`, `dual_tracking`, `quality`, `honesty_limits`,
-           `reading_guide`, most of `clip_metadata`.
-    Keeps only what the coach prompt and chat context actually consume.
-    """
-    match_telemetry = stage4.match_telemetry
-    rows = match_telemetry.rally_breakdown
-    if not rows:
-        return None
-
-    metadata = match_telemetry.match_metadata
-    fps = float(metadata.get("fps") or 0.0)
-    stage3_output = stage4.stage3_output
-    stage2_output = stage4.stage2_output
-    if frame_bounds:
-        analyzed_start, analyzed_end = int(frame_bounds[0]), int(frame_bounds[1])
-        analyzed_frames = analyzed_end - analyzed_start + 1
-        total_frames = max(
-            int(metadata.get("num_frames") or 0),
-            analyzed_frames,
-        ) + analyzed_start
-    else:
-        total_frames = int(metadata.get("num_frames") or 0)
-        analyzed_start, analyzed_end = 0, max(total_frames - 1, 0)
-        analyzed_frames = total_frames
-
-    watched_block, watched_track = _watched_player_block(
-        match_telemetry, player_record, fps,
-        (metadata.get("base_position") or [3.35, 3.05])[:2],
-        10,
-        stage3_output,
-    )
-    watched_label = watched_block["label"]
-
-    # --- video / court context (minimal) ---
-    stage2_fps = stage2_output.fps if stage2_output is not None else None
-    stage2_fps = stage2_fps or fps
-
-    video_block = {
-        "name": video_path,
-        "fps": _round_optional(stage2_fps, 3),
-        "analyzed_frames": analyzed_frames,
-        "analyzed_start_sec": round(analyzed_start / fps, 1) if fps else None,
-        "analyzed_end_sec": round(analyzed_end / fps, 1) if fps else None,
-    }
-
-    court_block = {
-        "length_m": metadata.get("court_length_m"),
-        "width_m": metadata.get("court_width_m"),
-        "net_x_m": 6.7,
-        "base_position": metadata.get("base_position"),
-    }
-
-    # --- compact macro ---
-    macro = dict(match_telemetry.macro_statistics)
-    # Ensure key summary fields present
-    macro_keys = [
-        "total_distance_m", "avg_speed_m_s", "max_speed_m_s",
-        "total_shots", "avg_shot_speed_m_s", "max_shot_speed_m_s",
-        "avg_rally_duration_s", "fastest_shot", "longest_rally",
-        "total_rallies", "total_sets",
-    ]
-    compact_macro = {k: macro.get(k) for k in macro_keys if macro.get(k) is not None}
-
-    # --- compact watched player / opponent ---
-    # watched_block already has the summary we need
-    compact_watched = {
-        "label": watched_block.get("label"),
-        "distance_covered_m": watched_block.get("distance_covered_m"),
-        "avg_speed_m_s": watched_block.get("avg_speed_m_s"),
-        "max_speed_m_s": watched_block.get("max_speed_m_s"),
-        "stroke_counts": watched_block.get("stroke_counts"),
-        "court_zones": watched_block.get("court_zones"),
-        "time_at_base_ratio": watched_block.get("time_at_base_ratio"),
-        "shots_hit": watched_block.get("shots_hit"),
-    }
-
-    opponent_block = _opponent_block(match_telemetry, internal_label)
-    if opponent_block is None:
-        # Single-player mode (pipeline default) or one-player runs: keep the
-        # structure but tell the chat model there is no opponent evidence.
-        compact_opponent = {
-            "label": "Opponent",
-            "note": (
-                "no opponent movement was recorded "
-                "(single-player tracking mode)"
-            ),
-        }
-    else:
-        compact_opponent = {
-            "label": opponent_block.get("label"),
-            "distance_covered_m": opponent_block.get("distance_covered_m"),
-            "avg_speed_m_s": opponent_block.get("avg_speed_m_s"),
-            "max_speed_m_s": opponent_block.get("max_speed_m_s"),
-            "stroke_counts": opponent_block.get("stroke_counts"),
-            "court_zones": opponent_block.get("court_zones"),
-            "time_at_base_ratio": opponent_block.get("time_at_base_ratio"),
-            "shots_hit": opponent_block.get("shots_hit"),
-        }
-
-    # --- match metadata (for set breakdown, timestamps) ---
-    match_meta = {
-        "total_duration_min": (
-            round((analyzed_end + 1 - analyzed_start) / fps / 60, 2)
-            if fps else None
-        ),
-        "total_rallies_analyzed": len(rows),
-        "total_sets_detected": int(macro.get("total_sets", 1)),
-        "tracked_player_label": "Player",
-        "tracked_player_bbox_norm": (
-            player_record.get("bbox_norm") if player_record else None
-        ),
-        "analyzed_start_sec": video_block["analyzed_start_sec"],
-        "analyzed_end_sec": video_block["analyzed_end_sec"],
-    }
-
-    # --- clip metadata (minimal — only fps for timestamp mapping) ---
-    clip_meta = {
-        "fps": _round_optional(stage2_fps, 3),
-    }
-
-    # --- compact rally breakdown (no detail) ---
-    compact_rallies = [_compact_rally_row(row, fps) for row in rows]
-
-    # --- compact shuttle summary ---
-    compact_shuttle = _compact_shuttle_summary(match_telemetry.shuttle_summary)
-
-    compact: Dict[str, Any] = {
-        "video": video_block,
-        "court": court_block,
-        "watched_player": compact_watched,
-        "opponent": compact_opponent,
-        "match_metadata": match_meta,
-        "clip_metadata": clip_meta,
-        "macro_statistics": compact_macro,
-        "rally_breakdown": compact_rallies,
-        "shuttle_summary": compact_shuttle,
-    }
-    return compact

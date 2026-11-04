@@ -169,7 +169,6 @@ class Stage3Output:
 class RallyMetrics:
     """Per-rally biomechanical and tactical metrics (Stage 4 output)."""
     rally_id: int
-    set_id: int
     start_frame: int
     end_frame: int
     duration_sec: float

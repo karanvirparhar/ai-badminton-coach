@@ -631,7 +631,7 @@ def _run_new_pipeline(video_path, player_record, opponent_record,
   )
   if pack is None:
     raise JobFailure(
-        "We couldn't find clear rally activity. Try a video with the "
+        "We couldn't find clear playing activity. Try a video with the "
         "court and players in view." + _picker_hint(
             (player_record or {}).get("bbox_norm")
         )
@@ -654,7 +654,7 @@ def _run_extraction_worker(job, video_path, mode, player_record,
   player_bbox = chosen_player.get("bbox_norm")
   try:
     if mode == "Full Match":
-      job["progress"] = "Looking at your rallies and movement..."
+      job["progress"] = "Looking at your movement and shot technique..."
       # The stage pipeline (pipeline.py, Stages 1-4) is the only match
       # engine: it runs the MLLM-optimized single-player coach config
       # (see _run_new_pipeline) — strided low-res detection over the play
@@ -1023,17 +1023,18 @@ else:
   )
   st.sidebar.caption(
       "Ollama receives a small set of sampled frames (dense near the "
-      "estimated impact for practice clips; impact-anchored frames per rally "
-      "for matches, preferring early and late rallies). Gemini receives the "
-      "full clip for practice and a rally-only highlight reel for matches. "
+      "estimated impact for practice clips; impact-anchored frames per "
+      "activity window for matches, opening and closing windows first). "
+      "Gemini receives the full clip for practice and a highlight reel of "
+      "coaching moments for matches. "
       "The local model must be running with its model pulled."
   )
 
 if get_shuttle_tracker() is not None:
   st.sidebar.caption(
       "Shuttle tracking is enabled: TrackNetV3 (TrackNet stage) locates "
-      "the shuttle in prioritized rally frames, and its telemetry joins "
-      "the coaching prompts."
+      "the shuttle in prioritized coaching-moment frames, and its "
+      "telemetry joins the coaching prompts."
   )
 
 if st.button("Browse files", type="primary", key="browse_video"):
@@ -1459,12 +1460,12 @@ if video_path is not None:
             if note == "position guess"
         ]
         if guessed:
+          swap_word = "side swap" if len(guessed) == 1 else "side swaps"
           st.warning(
-              "Both players look alike (same-colored kit), so after the "
-              f"side switch in set {', '.join(guessed)} the coach guessed "
-              "which one was yours by position. Please double-check the "
-              "annotated video, or re-pick the other player if the guess "
-              "looks wrong."
+              "Both players look alike (same-colored kit), so across the "
+              f"{swap_word} the coach guessed which one was yours by "
+              "position. Please double-check the annotated video, or "
+              "re-pick the other player if the guess looks wrong."
           )
 
       llm_ready = (

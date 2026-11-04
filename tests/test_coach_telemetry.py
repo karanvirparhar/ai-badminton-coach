@@ -3,9 +3,10 @@ Test the coach telemetry bridge (Stage 4 -> MLLM/app packaging).
 
 Verifies for a synthetic two-player + shuttle run:
 - watched_player block anchored on the UI-picked player (label A),
-- app/MLLM schema: rally rows with legacy keys + detail, quality, honesty,
-  reading guide, legacy compat blocks (match_metadata/clip_metadata),
-- rallies list for reel/frame sampling,
+- app/MLLM schema: technique + situational + shot_inventory + key_moments
+  blocks and internal activity_windows instead of rally rows, quality,
+  honesty, reading guide, legacy compat blocks (match_metadata/clip_metadata),
+- internal rallies list for reel/frame sampling,
 - per-rally annotation identity map (numpy record arrays; chosen_bbox and
   elbow derived from track keypoints),
 - JSON-safety: every float finite, loads as JSON (allow_nan=False),
@@ -191,29 +192,42 @@ def test_seeded_bridge():
     assert watched["picked_card"]["bbox_norm"] == [0.2, 0.3, 0.1, 0.4]
     assert "aggregates" in watched and "max_speed_m_s" in watched["aggregates"]
 
-    # Legacy compat keys the coach/app helpers read.
+    # Metadata carries no rally/set counts anymore.
     assert telemetry["match_metadata"]["tracked_player_label"] == "Player"
-    assert telemetry["match_metadata"]["total_rallies_analyzed"] == 2
+    assert "total_rallies_analyzed" not in telemetry["match_metadata"]
+    assert "total_sets_detected" not in telemetry["match_metadata"]
     assert telemetry["clip_metadata"]["fps"] > 0
     assert telemetry["clip_metadata"]["width"] == 1600
 
-    # Rally rows: legacy names + seconds + detail passthrough.
-    rows = telemetry["rally_breakdown"]
-    assert len(rows) == 2
-    for row in rows:
-        for key in ("rally_id", "start_frame", "end_frame", "impact_frame",
-                    "duration_sec", "avg_elbow_angle", "start_sec", "end_sec"):
-            assert key in row, f"row missing {key}"
-        assert row["player_label"] == "Player"
-        assert isinstance(row["detail"], dict)
-        assert "fps" in row["detail"]
-    shots = rows[0]["detail"]["shots"]
-    assert shots and all("t_sec" in shot and "likely_hitter" in shot
-                         for shot in shots)
+    # Derived fact blocks replace the rally rows (no rally vocabulary).
+    assert "rally_breakdown" not in telemetry
+    windows = telemetry["activity_windows"]
+    assert len(windows) == 2 and all(
+        all(key in window for key in
+            ("start_frame", "end_frame", "impact_frame", "duration_sec"))
+        for window in windows
+    )
+    technique = telemetry["technique"]
+    elbow = technique["elbow_angle_deg"]
+    assert {"mean", "min", "max"} <= set(elbow["overall"]), \
+        f"technique spread missing: {elbow}"
+    assert "early_third_mean" in elbow and "late_third_mean" in elbow
+    situational = telemetry["situational"]
+    assert situational, "no situational bucket filled"
+    assert all("count" in bucket for bucket in situational.values())
+    inventory = telemetry["shot_inventory"]
+    assert inventory and all(
+        "t_sec" in shot and "likely_hitter" in shot for shot in inventory
+    )
+    assert telemetry["shuttle_summary"]["total_shots"] > 0
+    # No Stage 4.5 run in this synthetic setup: key moments absent.
+    assert telemetry.get("key_moments") is None
 
-    # Rallies list for reel/chat sampling.
+    # Internal rallies list for reel/chat sampling (now with anchors).
     assert len(rallies) == 2 and all(
-        "start_frame" in r and "end_frame" in r for r in rallies
+        all(key in r for key in
+            ("start_frame", "end_frame", "impact_frame"))
+        for r in rallies
     )
 
     # Identity map records: shapes + A bbox + elbow from keypoints.
@@ -240,12 +254,17 @@ def test_seeded_bridge():
     assert "HOW TO READ" in telemetry["reading_guide"]
     assert telemetry["honesty_limits"]
 
-    # Coach helper compatibility: rally-# parsing uses our rows.
+    # Coach helper compatibility: time mentions parse without rally ids.
     from coach import CoachConsultation
-    stamps = CoachConsultation.mentioned_timestamps("what about rally 1", telemetry)
-    assert stamps, "rally timestamp parse failed"
+    stamps = CoachConsultation.mentioned_timestamps(
+        "what about 4.5 seconds?", telemetry
+    )
+    assert stamps == [4.5], f"timestamp parse failed: {stamps}"
+    assert CoachConsultation.mentioned_timestamps(
+        "rally 1", telemetry
+    ) == [], "rally parsing should be gone"
 
-    print("  shots:", len(shots),
+    print("  inventory:", len(inventory),
           "identity records:", sorted(player_frames.keys()))
     print(f"{PASS} test_seeded_bridge")
 

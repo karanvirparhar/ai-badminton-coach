@@ -20,8 +20,8 @@ from google.genai import types
 FRAME_MAX_DIMENSION = 640
 FRAME_JPEG_QUALITY = 72
 
-# Rally-reel budget for Gemini match uploads. The reel drops dead time between
-# rallies, downscales to at most REEL_MAX_DIMENSION, re-encodes at
+# Reel budget for Gemini match uploads. The reel drops dead time between
+# segments, downscales to at most REEL_MAX_DIMENSION, re-encodes at
 # REEL_OUTPUT_FPS, and never carries audio, keeping uploads far below the
 # Files API size limit even for long matches.
 REEL_MAX_DIMENSION = 1280
@@ -38,21 +38,24 @@ video and pose telemetry. Distinguish visible evidence from estimates; do not
 claim to see shuttle contact if it is not visible."""
   MATCH_SYSTEM_INSTRUCTION = """You are an elite, certified BWF (Badminton World
 Federation) head coach and match analyst known for sharp, motivating, and highly
-practical feedback. Your goal is to review multi-rally match telemetry and write
-a post-match "locker-room debrief" directly to the player.
+practical feedback. Your goal is to review the session telemetry and write a
+post-match "locker-room debrief" directly to the player.
 CRITICAL RULE: Never output raw algorithm numbers or cryptic units (like 2.134
 speed index or 0.053 height index) directly to the player. Instead, translate
 all telemetry into intuitive physical and biomechanical terms (e.g., "your
 contact point dropped from well above your head down to your chest"). Keep the
 tone encouraging, direct, and constructive.
+SPEAK IN MOMENTS AND PHASES, NEVER IN SCOREKEEPING: never use the words
+"rally", "set", "game", or "score"; talk about activity windows, exchanges,
+and phases (opening/middle/closing) of the session instead.
 Write the report as plain sections, not as a letter or memo: no title block
 such as "LOCKER-ROOM DEBRIEF", no "To:/From:/Subject:" lines, and no sign-off
 at the end; start directly with the first section's heading.
-Base every statement only on the supplied match telemetry, including any shuttle
+Base every statement only on the supplied telemetry, including any shuttle
 tracking telemetry: discuss fatigue and technical trends without claiming
-evidence that is not present in the data, and never describe set boundaries,
-shots, or rallies the telemetry does not show. Shuttle shot counts and speeds
-are estimates, not measurements."""
+evidence that is not present in the data, and never describe shots, drops, or
+movements the telemetry does not show. Shuttle shot counts and speeds are
+estimates, not measurements."""
 
   CHAT_SYSTEM_INSTRUCTION = """You are the student's elite, certified BWF
 (Badminton World Federation) head coach, chatting one-on-one after reviewing
@@ -101,16 +104,11 @@ question; describe only what is visible in them."""
     prompt = self.build_match_prompt(match_telemetry)
     frames = self.sample_match_frames(video_path, match_telemetry)
     frame_notes = ", ".join(
-        (
-            f"rally {frame['rally_id']} at {frame['timestamp_sec']}s"
-            if frame["rally_id"] is not None
-            else f"{frame['timestamp_sec']}s"
-        )
-        for frame in frames
+        f"{frame['timestamp_sec']}s" for frame in frames
     )
     prompt += (
-        "\n\nThe attached images are frames sampled from the rallies in "
-        f"match order. Their rallies and timestamps are: {frame_notes}. "
+        "\n\nThe attached images are frames sampled from the session in "
+        f"play order, at these timestamps: {frame_notes}. "
         "Each frame shows a key coaching moment — shuttle contact, the "
         "shuttle dropping (a missed pickup), or near-side play — where "
         "the analysis found one. "
@@ -140,7 +138,8 @@ question; describe only what is visible in them."""
     raise ValueError(f"Unsupported coaching provider: {self.backend}")
 
   def generate_match_feedback(self, video_path, match_telemetry):
-    # Match feedback can use the rally reel and match-wide telemetry together.
+    # Match feedback can use the prioritized-moments reel and match-wide
+    # telemetry together.
     if self.backend == "ollama":
       return self._request_ollama_chat(
           self._match_ollama_messages(video_path, match_telemetry)
@@ -150,10 +149,11 @@ question; describe only what is visible in them."""
           video_path,
           self.build_match_prompt(match_telemetry),
           self.MATCH_SYSTEM_INSTRUCTION,
-          # Stage 4.5's prioritized runs when present, else rally spans.
-          rallies=(
+          # Stage 4.5's prioritized runs when present, else activity windows.
+          segments=(
               self._prioritized_reel_segments(match_telemetry)
-              or match_telemetry.get("rally_breakdown")
+              or match_telemetry.get("activity_windows")
+              or []
           ),
       )
     raise ValueError(f"Unsupported coaching provider: {self.backend}")
@@ -189,10 +189,11 @@ question; describe only what is visible in them."""
           video_path,
           self.build_match_prompt(match_telemetry),
           self.MATCH_SYSTEM_INSTRUCTION,
-          # Stage 4.5's prioritized runs when present, else rally spans.
-          rallies=(
+          # Stage 4.5's prioritized runs when present, else activity windows.
+          segments=(
               self._prioritized_reel_segments(match_telemetry)
-              or match_telemetry.get("rally_breakdown")
+              or match_telemetry.get("activity_windows")
+              or []
           ),
       )
       return
@@ -244,7 +245,10 @@ question; describe only what is visible in them."""
         + "\n\n"
         + "The telemetry you measured during the analysis (pose, and "
         "shuttle tracking where available):\n"
-        + json.dumps(telemetry)
+        + json.dumps({
+            key: value for key, value in (telemetry or {}).items()
+            if key not in ("prioritized_frames", "activity_windows")
+        })
         + CoachConsultation.watched_player_anchor(telemetry)
     )
 
@@ -253,9 +257,8 @@ question; describe only what is visible in them."""
     """Return the video seconds a student's message refers to.
 
     Understands clock times ("4:30", "1:02:03"), bare seconds ("7s",
-    "12 seconds"), frame numbers ("frame 200"), and — in match mode — rally
-    references ("rally 4"), mapped through the telemetry's rally breakdown
-    to that rally's estimated impact moment.
+    "12 seconds"), and frame numbers ("frame 200"). Frames are mapped
+    through the telemetry's fps when provided.
     """
     if not text:
       return []
@@ -281,21 +284,6 @@ question; describe only what is visible in them."""
 
     for match in re.finditer(r"frame\s+(\d+)", text, re.IGNORECASE):
       add(int(match.group(1)) / fps)
-
-    breakdown = (telemetry or {}).get("rally_breakdown") or []
-    for match in re.finditer(r"rally\s*#?\s*(\d+)", text, re.IGNORECASE):
-      rally_id = int(match.group(1))
-      rally = next(
-          (item for item in breakdown if item.get("rally_id") == rally_id),
-          None,
-      )
-      if not rally:
-        continue
-      if rally.get("impact_frame") is not None:
-        add(rally["impact_frame"] / fps)
-      elif rally.get("start_frame") is not None:
-        end_frame = rally.get("end_frame", rally["start_frame"])
-        add((rally["start_frame"] + end_frame) / 2 / fps)
 
     return sorted(set(seconds))
 
@@ -397,9 +385,9 @@ question; describe only what is visible in them."""
     ``messages`` is the chat history (``user``/``assistant`` content dicts),
     ending with the student's new question. The analysis telemetry and the
     earlier coach feedback are attached as context for every reply. When the
-    question refers to a moment in the video ("at 7 seconds", "rally 3",
-    "frame 200"), frames around that moment are sampled and attached so the
-    coach can look at what the student is asking about.
+    question refers to a moment in the video ("at 7 seconds", "frame 200"),
+    frames around that moment are sampled and attached so the coach can look
+    at what the student is asking about.
     """
     if not messages:
       raise ValueError("A chat history is required.")
@@ -533,86 +521,82 @@ comparison only. Weigh the feedback by ``evidence_quality``."""
     return (
         f"\n\nWATCHED PLAYER: The student picked this player in the UI "
         f"(telemetry label {label!r}; the 'Player' chip in the "
-        "annotated video is them). Rally rows and "
+        "annotated video is them). The telemetry, technique blocks, and "
         "biomechanics below describe this player; address them as 'you', "
-        "and treat any opponent column as the other player. Rows with a "
-        "low labels_verified_ratio are uncertain — do not over-claim "
-        "from them."
+        "and treat any opponent aggregates as the other player. Trust "
+        "fields where verification is low as uncertain — do not "
+        "over-claim from them."
     )
 
   @staticmethod
   def build_match_prompt(match_telemetry):
-    sets_detected = match_telemetry.get("match_metadata", {}).get(
-        "total_sets_detected"
-    )
-    if not sets_detected:
-      sets_detected = "an unknown number of"
     watched_anchor = CoachConsultation.watched_player_anchor(match_telemetry)
     reading_guide = match_telemetry.get("reading_guide") or ""
     guide_block = f"\n\n{reading_guide}" if reading_guide else ""
-    # The prioritized-frames block is a frame-index transport for the
-    # samplers, not coach-readable evidence (the coach sees the sampled
-    # images); keep it out of the prompt dump.
+    # Internal frame transports (the prioritized set and the activity
+    # windows) feed the samplers, not the coach: keep both out of the
+    # prompt dump — the coach sees the sampled images and derived blocks.
+    internal_keys = ("prioritized_frames", "activity_windows")
     prompt_pack = {
         key: value
         for key, value in match_telemetry.items()
-        if key != "prioritized_frames"
+        if key not in internal_keys
     }
-    return f"""Here is the raw match telemetry JSON extracted from my match
-(which includes {sets_detected} detected sets):
+    return f"""Here is the raw telemetry extracted from my training session
+(pose, movement, and shuttle tracking where available):
 {watched_anchor}{guide_block}
 {json.dumps(prompt_pack)}
 
-Please write an engaging, high-impact post-match coaching report using the
+Please write an engaging, high-impact post-session coaching report using the
 following structure:
 
-1. **The Match Story (Overview):**
-   - A quick, motivating summary of the overall effort, match dynamic, and how
-   the momentum evolved from the opening rally through the final point.
-2. **Set-by-Set Breakdown:**
-   - Analyze how your performance, technical execution (like elbow extension),
-   and consistency shifted across each set played. If it went to 3 sets,
-   highlight how stamina held up in the decider.
-3. **Where the Match Slipped (Fatigue & Form Breakdown):**
-   - Analyze how physical fatigue affected performance over time. Translate
-   shuttle speed and contact height trends into clear physical terms (e.g.,
-   hitting late, losing reach, or arm-muscular fatigue).
+1. **Your Strengths Today:**
+   - What the player did well — stroke quality, court coverage, movement
+   efficiency, form consistency — grounded in the technique and
+   shot_inventory evidence.
+2. **Technique Analysis:**
+   - Form at the moments that matter (shuttle contact, reach, lunges): elbow
+   extension, body rotation, lunge mechanics, and contact height. Use the
+   `technique` block's early/middle/late thirds and min/max spread to show
+   how form held up through the session and how consistent it stayed.
+3. **Form Under Pressure:**
+   - From the `situational` block, compare short, medium, and long
+   exchanges: does the form collapse as exchanges lengthen? Do speed and
+   recovery degrade? Translate shuttle speed and contact height trends into
+   clear physical terms (hitting late, losing reach, arm fatigue).
 4. **The Core Technical Leak:**
-   - Highlight the single biggest mechanical flaw that cost points (e.g., the
-   bent-arm impact in late rallies) and explain why it hurt your performance
-   on court.
+   - The single biggest mechanical flaw holding the player back, using the
+   `key_moments` (contact, missed drops, near-side play) and the attached
+   images as evidence where visible.
 5. **Your Training Action Plan:**
-   - Give 2 specific, highly actionable drills or mindset shifts to fix these
+   - 2 specific, highly actionable drills or mindset shifts to fix these
    exact leaks before the next training session.
 
-Rules for reading the telemetry: base the set-by-set breakdown strictly on the
-``set_id`` groupings present in the rally data — if only one set was detected,
-compare how play evolved from the opening rallies to the closing ones instead
-of describing set boundaries that do not exist. Shuttle shot counts and speeds
-are pixel-space estimates from shuttle tracking, not real-world measurements;
-say nothing about shuttle movement if the telemetry is absent. Per-rally
-``contact_metrics`` join the shuttle to each rally's estimated impact
-(direction-reversal confirmation, contact height relative to the head, outgoing
-speed); ``shuttle_summary``'s early-vs-late outgoing-speed and contact-height
-trends are the direct evidence for the fatigue analysis — prefer them over
-whole-match averages. Where video or sampled frames are attached, use them as
+Rules for reading the telemetry: speak in moments, exchanges, and phases of
+the session — never in rallies, sets, games, or scores; there is no
+scoreboard in the data. Shuttle shot counts and speeds are pixel-space
+estimates from shuttle tracking, not real-world measurements; say nothing
+about shuttle movement if the telemetry is absent. `shot_inventory` and
+`shuttle_summary`'s early-vs-late outgoing-speed and contact-height trends
+are the direct evidence for the fatigue and pace analysis — prefer them over
+whole-session averages. Where sampled frames are attached, use them as
 visual context and describe only what is visible."""
 
-  def _consult_gemini(self, video_path, prompt, system_instruction, rallies=None):
+  def _consult_gemini(self, video_path, prompt, system_instruction, segments=None):
     """Send a prompt with video to Gemini.
 
-    For match analysis (``rallies`` provided), the video is first condensed
-    into a rally-only highlight reel so uploads stay well below the Files API
-    size limit. If the reel cannot be built, the original video is sent as a
-    fallback.
+    For match analysis (``segments`` provided), the video is first
+    condensed into a highlight reel of the prioritized moments so uploads
+    stay well below the Files API size limit. If the reel cannot be built,
+    the original video is sent as a fallback.
     """
     if not self.api_key:
       raise ValueError("A Gemini API key is required.")
 
     upload_path = video_path
     reel_path = None
-    if rallies:
-      reel_path = self.build_match_reel(video_path, rallies)
+    if segments:
+      reel_path = self.build_match_reel(video_path, segments)
       if reel_path:
         upload_path = reel_path
 
@@ -687,20 +671,20 @@ visual context and describe only what is visible."""
           "Start Ollama and try again."
       ) from error
 
-  def _stream_gemini(self, video_path, prompt, system_instruction, rallies=None):
+  def _stream_gemini(self, video_path, prompt, system_instruction, segments=None):
     """Yield a Gemini video-grounded response incrementally.
 
     Shares the sync path's upload/reel handling (`_consult_gemini`):
-    match prompts are condensed into the rally reel before upload, with
-    the original video as fallback.
+    match prompts are condensed into the prioritized-moments reel before
+    upload, with the original video as fallback.
     """
     if not self.api_key:
       raise ValueError("A Gemini API key is required.")
 
     upload_path = video_path
     reel_path = None
-    if rallies:
-      reel_path = self.build_match_reel(video_path, rallies)
+    if segments:
+      reel_path = self.build_match_reel(video_path, segments)
       if reel_path:
         upload_path = reel_path
 
@@ -857,38 +841,16 @@ visual context and describe only what is visible."""
     return sampled_frames
 
   @staticmethod
-  def _rally_id_for_frame(rally_rows, frame_index):
-    """Rally id whose span contains the frame (nearest span otherwise)."""
-    best_id = None
-    best_distance = None
-    for row in rally_rows:
-      start_frame = row.get("start_frame")
-      end_frame = row.get("end_frame")
-      if start_frame is None or end_frame is None:
-        continue
-      if int(start_frame) <= frame_index <= int(end_frame):
-        return row.get("rally_id")
-      distance = min(
-          abs(frame_index - int(start_frame)),
-          abs(frame_index - int(end_frame)),
-      )
-      if best_distance is None or distance < best_distance:
-        best_distance = distance
-        best_id = row.get("rally_id")
-    return best_id
-
-  @staticmethod
   def _select_prioritized_report_frames(
       match_telemetry, prioritized, total_frames, max_frames
   ):
-    """(rally_id, frame_index) pairs drawn from the Stage 4.5 set.
+    """Frame indices drawn from the Stage 4.5 set, in report order.
 
     Contact frames fill the budget first, then drop frames, then
     near-side frames; each category is spread evenly across the match so
     a tight budget still sees the whole arc. The selector emits
     disjoint categories, but frames are deduped defensively anyway.
     """
-    rally_rows = (match_telemetry or {}).get("rally_breakdown") or []
     wanted = []
     seen = set()
     remaining = int(max_frames)
@@ -911,10 +873,7 @@ visual context and describe only what is visible."""
         if frame_index in seen:
           continue
         seen.add(frame_index)
-        wanted.append((
-            CoachConsultation._rally_id_for_frame(rally_rows, frame_index),
-            frame_index,
-        ))
+        wanted.append(frame_index)
         remaining -= 1
         if remaining <= 0:
           break
@@ -922,13 +881,12 @@ visual context and describe only what is visible."""
 
   @staticmethod
   def _prioritized_reel_segments(match_telemetry, max_gap=15):
-    """Rally-style segment dicts from the Stage 4.5 prioritized frames.
+    """Segment dicts from the Stage 4.5 prioritized frames.
 
-    The Gemini highlight reel renders these runs instead of whole rally
-    spans, so the uploaded video carries only the coaching-relevant
-    moments (shuttle contact, drops, near-side play). Empty when the
-    telemetry has no prioritized block; callers fall back to the rally
-    spans.
+    The Gemini highlight reel renders these runs, so the uploaded video
+    carries only the coaching-relevant moments (shuttle contact, drops,
+    near-side play). Empty when the telemetry has no prioritized block;
+    callers fall back to the internal activity windows.
     """
     prioritized = (match_telemetry or {}).get("prioritized_frames") or {}
     frames = prioritized.get("frames") or []
@@ -942,24 +900,24 @@ visual context and describe only what is visible."""
     ]
 
   @staticmethod
-  def _prioritize_rallies(rallies):
-    """Order rally tuples for frame sampling.
+  def _prioritize_windows(windows):
+    """Order activity-window tuples for frame sampling.
 
-    The fresh-form rallies come first, then the late-match rallies (the two
-    halves the fatigue analysis compares), then the longest remaining ones.
-    ``rallies`` entries are ``(rally_dict, start_frame, end_frame)`` tuples.
+    The opening exchanges come first, then the closing ones (the two ends
+    the fatigue analysis compares), then the longest remaining ones.
+    ``windows`` entries are ``(window_dict, start_frame, end_frame)`` tuples.
     """
-    count = len(rallies)
+    count = len(windows)
     head_count = min(3, count)
     indices = list(range(head_count))
     indices.extend(range(max(head_count, count - 3), count))
     rest = sorted(
         (index for index in range(count) if index not in set(indices)),
-        key=lambda index: rallies[index][2] - rallies[index][1],
+        key=lambda index: windows[index][2] - windows[index][1],
         reverse=True,
     )
     indices.extend(rest)
-    return [rallies[index] for index in indices]
+    return [windows[index] for index in indices]
 
   @staticmethod
   def sample_match_frames(
@@ -970,17 +928,17 @@ visual context and describe only what is visible."""
       max_frames=16,
       max_dimension=FRAME_MAX_DIMENSION,
   ):
-    """Sample impact-anchored frames from each rally for the Ollama report.
+    """Sample coaching-moment frames for the Ollama report.
 
     When the telemetry carries Stage 4.5's prioritized frame set, the
-    report samples from it instead: shuttle-contact windows first, then
+    report samples from it: shuttle-contact windows first, then
     shuttle-drop windows, then near-side frames, each spread across the
-    match. Otherwise every selected rally contributes its estimated
+    session. Otherwise every activity window contributes its estimated
     impact frame plus the moment just before it (preparation), so each
     image shows a coaching-relevant pose instead of an arbitrary instant.
-    When the frame budget is tight, rallies are prioritized: first three,
-    last three, then the longest remaining. Frames are returned in
-    chronological order, labeled with their rally id.
+    When the frame budget is tight, the opening and closing windows come
+    first, then the longest remaining ones. Frames are returned in
+    chronological order with their timestamps.
     """
     capture = cv2.VideoCapture(video_path)
     if not capture.isOpened():
@@ -993,14 +951,14 @@ visual context and describe only what is visible."""
       capture.release()
       raise ValueError("Could not read the uploaded video's frame rate or length.")
 
-    rallies = []
-    for rally in match_telemetry.get("rally_breakdown", []):
-      start_frame = max(0, int(rally.get("start_frame", 0)))
+    windows = []
+    for window in match_telemetry.get("activity_windows") or []:
+      start_frame = max(0, int(window.get("start_frame", 0)))
       end_frame = min(
-          int(rally.get("end_frame", total_frames - 1)), total_frames - 1
+          int(window.get("end_frame", total_frames - 1)), total_frames - 1
       )
       if start_frame <= end_frame:
-        rallies.append((rally, start_frame, end_frame))
+        windows.append((window, start_frame, end_frame))
 
     wanted = []
     prioritized = (match_telemetry or {}).get("prioritized_frames") or {}
@@ -1012,21 +970,20 @@ visual context and describe only what is visible."""
       )
 
     if not wanted:
-      if rallies:
+      if windows:
         prep_offset = max(1, round(prep_window_sec * fps))
         follow_offset = max(1, round(follow_window_sec * fps))
-        for rally, start_frame, end_frame in (
-            CoachConsultation._prioritize_rallies(rallies)
+        for window, start_frame, end_frame in (
+            CoachConsultation._prioritize_windows(windows)
         ):
-          impact_frame = rally.get("impact_frame")
+          impact_frame = window.get("impact_frame")
           if impact_frame is None or not (
               start_frame <= int(impact_frame) <= end_frame
           ):
             impact_frame = (start_frame + end_frame) // 2
 
-          # Budget priority within a rally: impact first, then preparation,
-          # so a truncated group still shows the key moment. Follow-through
-          # frame removed to reduce frame count per rally from 3 to 2.
+          # Budget priority within a window: impact first, then
+          # preparation, so a truncated group still shows the key moment.
           candidates = [
               int(impact_frame),
               max(start_frame, int(impact_frame) - prep_offset),
@@ -1037,25 +994,24 @@ visual context and describe only what is visible."""
               break
             if frame_index not in seen:
               seen.add(frame_index)
-              wanted.append((rally.get("rally_id"), frame_index))
+              wanted.append(frame_index)
           if len(wanted) >= max_frames:
             break
       else:
-        wanted = [
-            (None, int(frame_index))
+        wanted = list(
+            int(frame_index)
             for frame_index in np.linspace(
                 0, total_frames - 1, num=min(12, total_frames), dtype=int
             )
-        ]
+        )
 
     sampled_frames = []
     try:
-      for rally_id, frame_index in sorted(wanted, key=lambda item: item[1]):
+      for frame_index in sorted(wanted):
         frame_record = CoachConsultation._encode_frame(
             capture, frame_index, fps, max_dimension
         )
         if frame_record is not None:
-          frame_record["rally_id"] = rally_id
           sampled_frames.append(frame_record)
     finally:
       capture.release()
@@ -1067,21 +1023,22 @@ visual context and describe only what is visible."""
   @staticmethod
   def build_match_reel(
       video_path,
-      rallies,
+      segments,
       max_duration_sec=REEL_MAX_DURATION_SEC,
       output_fps=REEL_OUTPUT_FPS,
       max_dimension=REEL_MAX_DIMENSION,
   ):
-    """Concatenate the rally segments into one compact clip for Gemini.
+    """Concatenate the activity segments into one compact clip for Gemini.
 
-    The reel keeps only the detected rally intervals (dropping the dead time
-    between them), downscales to at most ``max_dimension`` on the long side,
-    and re-encodes at a reduced frame rate; OpenCV output never carries
-    audio. If the rallies total more than ``max_duration_sec``, the
-    fresh-form and late-match rallies are always kept and the remaining
-    budget is spent on the longest rallies, since those carry the most
-    technical evidence. Returns the reel path, or None when no frames could
-    be written (callers should fall back to the original video).
+    The reel keeps only the prioritized activity intervals (dropping the
+    dead time between them), downscales to at most ``max_dimension`` on
+    the long side, and re-encodes at a reduced frame rate; OpenCV output
+    never carries audio. If the segments total more than
+    ``max_duration_sec``, the opening and closing segments are always kept
+    and the remaining budget is spent on the longest segments, since those
+    carry the most technical evidence. Returns the reel path, or None when
+    no frames could be written (callers should fall back to the original
+    video).
     """
     capture = cv2.VideoCapture(video_path)
     if not capture.isOpened():
@@ -1096,20 +1053,21 @@ visual context and describe only what is visible."""
       capture.release()
       return None
 
-    segments = []
-    for rally in rallies:
-      start_frame = max(0, int(rally.get("start_frame", 0)))
+    chosen_from = []
+    for segment in segments:
+      start_frame = max(0, int(segment.get("start_frame", 0)))
       end_frame = min(
-          int(rally.get("end_frame", total_frames - 1)), total_frames - 1
+          int(segment.get("end_frame", total_frames - 1)), total_frames - 1
       )
       if start_frame <= end_frame:
-        segments.append((start_frame, end_frame))
+        chosen_from.append((start_frame, end_frame))
+    segments = chosen_from
     if not segments:
       capture.release()
       return None
 
-    # Always keep the fresh-form and late-match rallies; spend the remaining
-    # duration budget on the longest rallies.
+    # Always keep the opening and closing segments; spend the remaining
+    # duration budget on the longest segments.
     head = segments[:3]
     chosen = head + [
         segment for segment in segments[-3:] if segment not in head

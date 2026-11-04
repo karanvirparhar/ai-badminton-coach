@@ -68,7 +68,6 @@ def _rally(rally_id, start_frame, end_frame, impact_frame=None, shots=()):
     """One RallyMetrics row with optional shot events in its detail."""
     return RallyMetrics(
         rally_id=rally_id,
-        set_id=0,
         start_frame=start_frame,
         end_frame=end_frame,
         duration_sec=(end_frame - start_frame) / 30.0,
@@ -311,12 +310,6 @@ def test_runs_from_frames():
 
 def test_coach_report_selection():
     """The report sampler fills its budget contact > drop > near side."""
-    match_telemetry = {
-        "rally_breakdown": [
-            {"rally_id": 0, "start_frame": 0, "end_frame": 100},
-            {"rally_id": 1, "start_frame": 200, "end_frame": 300},
-        ]
-    }
     prioritized = {
         "frames": [10, 20, 50, 210, 250],
         "contact": [50],
@@ -324,27 +317,27 @@ def test_coach_report_selection():
         "near_side": [10, 250],
     }
     wanted = CoachConsultation._select_prioritized_report_frames(
-        match_telemetry, prioritized, total_frames=1000, max_frames=4
+        {}, prioritized, total_frames=1000, max_frames=4
     )
     assert len(wanted) == 4, f"budget not respected: {wanted}"
-    assert wanted[0] == (0, 50), f"contact should come first: {wanted}"
-    assert (0, 20) in wanted and (1, 210) in wanted
-    assert (0, 10) in wanted  # near-side fills the last slot
+    assert wanted[0] == 50, f"contact should come first: {wanted}"
+    assert 20 in wanted and 210 in wanted
+    assert 10 in wanted  # near-side fills the last slot
     # Frames outside the video are never selected.
     wanted_clipped = CoachConsultation._select_prioritized_report_frames(
-        match_telemetry,
+        {},
         {**prioritized, "contact": [50, 5000]},
         total_frames=1000,
         max_frames=16,
     )
-    assert all(frame < 1000 for _, frame in wanted_clipped)
+    assert all(frame < 1000 for frame in wanted_clipped)
 
 
-def test_report_prompt_excludes_prioritized_block():
-    """The prioritized block rides the pack but never the prompt dump."""
+def test_report_prompt_excludes_internal_transports():
+    """Internal frame transports ride the pack but never the prompt dump."""
     match_telemetry = {
-        "match_metadata": {"total_sets_detected": 1},
-        "rally_breakdown": [{"rally_id": 0}],
+        "technique": {"elbow_angle_deg": {"overall": {"mean": 148.0}}},
+        "activity_windows": [{"start_frame": 0, "end_frame": 90}],
         "prioritized_frames": {
             "frames": [1, 2, 3],
             "contact": [1],
@@ -356,7 +349,10 @@ def test_report_prompt_excludes_prioritized_block():
     assert "prioritized_frames" not in prompt, (
         "the block must not be dumped into the prompt"
     )
-    assert "rally_breakdown" in prompt, "the rest of the pack stays"
+    assert "activity_windows" not in prompt, (
+        "the windows must not be dumped into the prompt"
+    )
+    assert "elbow_angle_deg" in prompt, "the evidence blocks stay"
 
 
 # ---------------------------------------------------------------------------
@@ -378,7 +374,7 @@ def main():
         test_pack_roundtrip,
         test_runs_from_frames,
         test_coach_report_selection,
-        test_report_prompt_excludes_prioritized_block,
+        test_report_prompt_excludes_internal_transports,
     ]
     passed = failed = 0
     for test in tests:

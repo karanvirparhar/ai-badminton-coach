@@ -199,10 +199,11 @@ def test_synthetic_players():
     )
     telemetry = stage4.match_telemetry
 
-    # Required contract keys (test harness contract).
+    # Required contract keys (test harness contract). Sets are gone:
+    # activity windows stay internal, no set vocabulary.
     macro = telemetry.macro_statistics
     for key in ("total_distance_m", "avg_speed_m_s", "max_speed_m_s",
-                "total_rallies", "total_sets"):
+                "total_rallies"):
         assert key in macro, f"macro missing key: {key}"
 
     pt = telemetry.player_tracking
@@ -465,7 +466,7 @@ def _run_video_test(video_path: str, frame_bounds: tuple, expected_tracks: int,
 
     macro = telemetry.macro_statistics
     for key in ("total_distance_m", "avg_speed_m_s", "max_speed_m_s",
-                "total_rallies", "total_sets"):
+                "total_rallies"):
         assert key in macro, f"macro missing key: {key}"
 
     for key in ("tracks", "total_frames_tracked", "avg_coverage"):

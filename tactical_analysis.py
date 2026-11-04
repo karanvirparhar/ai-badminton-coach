@@ -1508,7 +1508,6 @@ def _build_rally_metrics(
     opponent_pack: Optional[Dict[str, Any]] = None,
     kin_by_track: Optional[Dict[int, PlayerKinematics]] = None,
     base: Tuple[float, float] = (3.35, 3.05),
-    set_id: int = 1,
 ) -> RallyMetrics:
     """RallyMetrics for one rally span for the primary (chosen) player."""
     r_start, r_end = span
@@ -1603,7 +1602,6 @@ def _build_rally_metrics(
 
     return RallyMetrics(
         rally_id=rally_id,
-        set_id=set_id,
         start_frame=r_start,
         end_frame=r_end,
         duration_sec=round(duration, 3),
@@ -2191,7 +2189,7 @@ def _assemble_telemetry(
         start_frame,
     )
 
-    # Rally ids/sets are internal bookkeeping only (activity windows for
+    # Rally ids are internal bookkeeping only (activity windows for
     # aggregation + Stage 4.5 anchors); the coach MLLM never sees them.
     rally_breakdown = [
         _build_rally_metrics(
@@ -2207,7 +2205,6 @@ def _assemble_telemetry(
             opponent_pack=opponent_pack,
             kin_by_track=kin_by_track,
             base=base,
-            set_id=1,
         )
         for rally_id, span in enumerate(rally_spans, start=1)
     ]
