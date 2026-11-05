@@ -56,7 +56,7 @@ def main():
         video_path,
         frame_bounds=None,
         config=config,
-        progress_callback=progress_callback,
+        progress=progress_callback,
     )
 
     pipeline_elapsed = time.time() - start
