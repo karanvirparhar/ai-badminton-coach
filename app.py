@@ -627,13 +627,13 @@ def _run_new_pipeline(video_path, player_record, opponent_record,
   from coach_telemetry import build_coach_telemetry
 
   config = PipelineConfig(
-      player_stride=10,
+      player_stride=15,
       player_target_imgsz=320,
       player_max_workers=4,
       player_batch_size=16,
       homography_precompute=False,
       play_span_stride=16,
-      shuttle_config=ShuttleConfig(max_tracked_frames=3000),
+      shuttle_config=ShuttleConfig(max_tracked_frames=2000),
   )
   stage4 = perform_match_analysis(
       video_path,
