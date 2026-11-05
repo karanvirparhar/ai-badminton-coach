@@ -549,9 +549,16 @@ def _report_status_fragment(job_key):
   if status == "running":
     elapsed = int(time.time() - job["started"])
     progress_msg = job.get("progress") or "Your coach is thinking and will provide feedback here..."
-    st.status(progress_msg, expanded=True, state="running").caption(
-        f"({elapsed} s elapsed)"
-    )
+    status_box = st.status(progress_msg, expanded=True, state="running")
+    status_box.caption(f"({elapsed} s elapsed)")
+    # The report streams chunk by chunk into the job text while the model
+    # writes it: showing the partial text here turns a minutes-long silent
+    # timer into a report that visibly builds on screen (the worker's
+    # streaming means the text arrives continuously; hiding it just makes
+    # the student stare at a spinner).
+    partial_text = "".join(job.get("text") or []).strip()
+    if partial_text:
+      st.markdown(partial_text)
   elif status == "error":
     st.status(job.get("error_message", "Report generation failed"), expanded=True, state="error")
   elif status == "complete":

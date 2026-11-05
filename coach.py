@@ -40,7 +40,14 @@ claim to see shuttle contact if it is not visible."""
   MATCH_SYSTEM_INSTRUCTION = """You are an elite, certified BWF (Badminton World
 Federation) head coach and match analyst known for sharp, motivating, and highly
 practical feedback. Your goal is to review the session telemetry and write a
-post-match "locker-room debrief" directly to the player.
+post-session debrief directly to the player.
+FORMAT IS FIXED AND SHORT: five numbered markdown sections, each heading on
+its own line in the form "### 1. Strengths Today", "### 2. Technique",
+"### 3. Form Under Pressure", "### 4. Biggest Leak", "### 5. Training Plan".
+Keep every section tight — short, lead-first sentences or bullets, no
+filler, no preamble or transitions — but give each section all the concrete
+points the evidence supports: depth from telemetry, never padding. The
+player reads it on a phone between sessions.
 CRITICAL RULE: Never output raw algorithm numbers or cryptic units (like 2.134
 speed index or 0.053 height index) directly to the player. Instead, translate
 all telemetry into intuitive physical and biomechanical terms (e.g., "your
@@ -550,40 +557,34 @@ comparison only. Weigh the feedback by ``evidence_quality``."""
 {watched_anchor}{guide_block}
 {json.dumps(prompt_pack)}
 
-Please write an engaging, high-impact post-session coaching report using the
-following structure:
+Write the report with EXACTLY these five sections. Open every section with
+one markdown heading carrying its number, nothing else on that line:
 
-1. **Your Strengths Today:**
-   - What the player did well — stroke quality, court coverage, movement
-   efficiency, form consistency — grounded in the technique and
-   shot_inventory evidence.
-2. **Technique Analysis:**
-   - Form at the moments that matter (shuttle contact, reach, lunges): elbow
-   extension, body rotation, lunge mechanics, and contact height. Use the
-   `technique` block's early/middle/late thirds and min/max spread to show
-   how form held up through the session and how consistent it stayed.
-3. **Form Under Pressure:**
-   - From the `situational` block, compare short, medium, and long
-   exchanges: does the form collapse as exchanges lengthen? Do speed and
-   recovery degrade? Translate shuttle speed and contact height trends into
-   clear physical terms (hitting late, losing reach, arm fatigue).
-4. **The Core Technical Leak:**
-   - The single biggest mechanical flaw holding the player back, using the
-   `key_moments` (contact, missed drops, near-side play) and the attached
-   images as evidence where visible.
-5. **Your Training Action Plan:**
-   - 2 specific, highly actionable drills or mindset shifts to fix these
-   exact leaks before the next training session.
+### 1. Strengths Today
+### 2. Technique
+### 3. Form Under Pressure
+### 4. Biggest Leak
+### 5. Training Plan
 
-Rules for reading the telemetry: speak in moments, exchanges, and phases of
-the session — never in rallies, sets, games, or scores; there is no
-scoreboard in the data. Shuttle shot counts and speeds are pixel-space
-estimates from shuttle tracking, not real-world measurements; say nothing
-about shuttle movement if the telemetry is absent. `shot_inventory` and
-`shuttle_summary`'s early-vs-late outgoing-speed and contact-height trends
-are the direct evidence for the fatigue and pace analysis — prefer them over
-whole-session averages. Where sampled frames are attached, use them as
-visual context and describe only what is visible."""
+Keep every section tight — short, lead-first sentences or bullets, no
+filler — but give each section all the concrete points the evidence
+supports; depth must come from telemetry, not padding. Section 5 states
+specific drills that fix exactly the leak in section 4.
+Translate evidence into physical form: strengths from `technique` consistency
+and `shot_inventory` quality; section 2 from form at shuttle contact, reach,
+and lunges (elbow, rotation, lunge knee, contact height) using the
+`technique` early/middle/late thirds and min/max spread; section 3 from the
+`situational` short/medium/long buckets (does form collapse as exchanges
+lengthen?); section 4 is the single biggest mechanical leak with its visible
+`key_moments` evidence; section 5 fixes exactly that leak.
+
+Rules: speak in moments, exchanges, and session phases — never rallies,
+sets, games, or scores (there is no scoreboard here). Shuttle shot counts
+and speeds are pixel-space estimates, not real-world measurements; say
+nothing about shuttle movement if the telemetry is absent. Early-vs-late
+outgoing-speed and contact-height trends in `shot_inventory` are the fatigue
+and pace evidence — prefer them over whole-session averages. Treat attached
+frames as visual context only; describe what is visible, nothing more."""
 
   def _consult_gemini(self, video_path, prompt, system_instruction, segments=None):
     """Send a prompt with video to Gemini.
@@ -643,6 +644,12 @@ visual context and describe only what is visible."""
         "model": self.model_name,
         "stream": True,
         "messages": messages,
+        # Thinking-capable models (gemma4, qwen3.8) reason before answering;
+        # Ollama turns it on by default and the reasoning streams in a field
+        # the coach never shows — real minutes at local token rates. The
+        # report/chat prompts already carry the full telemetry analysis, so
+        # the model has no evidence gap to think through.
+        "think": False,
     }).encode("utf-8")
     request = Request(
         f"{self.base_url}/api/chat",
@@ -746,6 +753,8 @@ visual context and describe only what is visible."""
         "model": self.model_name,
         "stream": False,
         "messages": messages,
+        # Same reasoning as `_stream_ollama`: no hidden thinking tokens.
+        "think": False,
     }).encode("utf-8")
     request = Request(
         f"{self.base_url}/api/chat",
