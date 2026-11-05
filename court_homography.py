@@ -64,18 +64,6 @@ ORB_REDETECT_INTERVAL = 30  # Re-detect features every N frames
 ORB_NFEATURES = 500
 RANSAC_THRESHOLD_PX = 3.0  # For per-frame findHomography
 
-# Coordinate bounds for valid projections (pixels)
-MAX_VALID_PIXEL_COORD = 1e6  # Reject projections beyond this (vanishing line artifacts)
-
-
-def is_finite_point(pt: Optional[Tuple[float, float]]) -> bool:
-    """Check if a point has finite, reasonable coordinates."""
-    if pt is None:
-        return False
-    x, y = pt
-    return (np.isfinite(x) and np.isfinite(y) and 
-            abs(x) < MAX_VALID_PIXEL_COORD and abs(y) < MAX_VALID_PIXEL_COORD)
-
 
 @dataclass
 class CourtLineColors:
@@ -1063,13 +1051,6 @@ def _intersection_distances(court: np.ndarray) -> np.ndarray:
   for line_y in COURT_LINE_Y_M:
     dy = np.minimum(dy, np.abs(rest[:, 1] - line_y))
   return np.hypot(dx, dy)
-
-
-def _court_line_score(court: np.ndarray) -> float:
-  """Mean intersection-snapping distance (capped per point at 1.5 m)."""
-  if len(court) == 0:
-    return float("inf")
-  return float(np.mean(np.minimum(_intersection_distances(court), 1.5)))
 
 
 def build_local_homography(

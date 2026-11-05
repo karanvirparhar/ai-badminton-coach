@@ -15,8 +15,6 @@ from dataclasses import dataclass, field
 from typing import List, Dict, Optional, Tuple, Any, Callable
 import threading
 
-import numpy as np
-
 from frame_prioritization import (
     FramePrioritizationConfig,
     PrioritizedFrames,
@@ -75,16 +73,6 @@ class ShuttleDetectionFrame:
     """Shuttle detections for one frame."""
     frame_idx: int
     detections: List[ShuttleDetection] = field(default_factory=list)
-
-
-@dataclass
-class Stage2ShuttleOutput:
-    """Output from Stage 2: per-frame shuttle detections."""
-    frame_detections: List[ShuttleDetectionFrame] = field(default_factory=list)
-    raw_detections: List[ShuttleDetectionFrame] = field(default_factory=list)
-    video_width: int = 0
-    video_height: int = 0
-    fps: float = 30.0
 
 
 @dataclass
@@ -219,16 +207,6 @@ class ShuttleTrajectory:
     positions: List[Tuple[float, float]] = field(default_factory=list)  # (x, y) in pixels
     visibilities: List[float] = field(default_factory=list)  # Visibility scores
     interpolated: List[bool] = field(default_factory=list)  # True if interpolated
-
-
-@dataclass
-class Stage3ShuttleOutput:
-    """Output from Stage 3: Shuttle trajectory reconstruction."""
-    trajectory: ShuttleTrajectory = field(default_factory=ShuttleTrajectory)
-    raw_detections: List[ShuttleDetectionFrame] = field(default_factory=list)
-    video_width: int = 0
-    video_height: int = 0
-    fps: float = 30.0
 
 
 @dataclass

@@ -12,7 +12,6 @@ future work.
 import math
 import os
 import queue
-import sys
 import threading
 from dataclasses import dataclass
 from typing import Optional, List
@@ -651,26 +650,6 @@ def _median_background(
 
   median = np.median(np.array(samples), axis=0)[..., ::-1]  # BGR -> RGB
   return np.moveaxis(median.astype(np.uint8), -1, 0)  # (3, H, W)
-
-
-def _window_to_tensor(window, background):
-  """Pack consecutive BGR frames into one model input (1, C, 288, 512).
-
-  Follows upstream preprocessing: RGB channels, resized to the input
-  geometry, the estimated background prepended for ``concat`` checkpoints,
-  normalized to [0, 1].
-  """
-  processed = []
-  if background is not None:
-    processed.append(background.astype(np.float32))
-
-  for frame in window:
-    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    rgb = cv2.resize(rgb, (INPUT_WIDTH, INPUT_HEIGHT))
-    processed.append(np.moveaxis(rgb, -1, 0).astype(np.float32))
-
-  stacked = np.concatenate(processed, axis=0) / 255.0
-  return torch.from_numpy(stacked).unsqueeze(0).float()
 
 
 def _decode_heatmap(heatmap, scale_x, scale_y):

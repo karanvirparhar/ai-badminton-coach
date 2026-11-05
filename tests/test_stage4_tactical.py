@@ -10,11 +10,14 @@ Verifies:
 - Pose-based stroke fallback (no shuttle data)
 - Rally segmentation and per-rally metrics
 - Match telemetry aggregation (players + shuttle analysis)
-- End-to-end on real videos (sample1.mp4 short clip, full match)
+- End-to-end on real videos (--video-short single-player clip,
+  --video-full dual-tracking match window)
 """
 
 import sys
 from pathlib import Path
+
+import cv2
 
 # Add project root to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -243,8 +246,8 @@ def test_synthetic_players():
     rec_time = player_a["avg_recovery_time_s"]
     assert rec_time is not None and 0.6 < rec_time < 1.8, f"recovery {rec_time}"
 
-    # Per-frame tactical rows are no longer extracted; aggregate kinematics
-    # (footwork_counts, distances, recovery) carry the movement picture.
+    # Movement shows up in the aggregate kinematics (footwork_counts,
+    # distances, recovery), not per-frame rows.
     assert "per_frame" not in player_a, "per_frame rows should be dropped"
 
     # Rallies: stillness split after idle tail -> exactly 1 activity rally.
@@ -486,26 +489,38 @@ def _run_video_test(video_path: str, frame_bounds: tuple, expected_tracks: int,
     return stage4
 
 
-def test_sample1():
-    """Test on sample1.mp4 (short clip, 31 frames, single player visible)."""
+def test_short_video(video_path: str):
+    """End-to-end single-track run on a short recording."""
+    cap = cv2.VideoCapture(video_path)
+    try:
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    finally:
+        cap.release()
+    frame_end = max(0, min(30, total_frames - 1))
+
     stage4 = _run_video_test(
-        "examples/sample1.mp4", (0, 30), expected_tracks=1,
+        video_path, (0, frame_end), expected_tracks=1,
         single_player_mode=True,
     )
     pt = stage4.match_telemetry.player_tracking
     assert pt.get("tracks") == 1, f"Expected 1 track, got {pt.get('tracks')}"
-    print(f"  {PASS} test_sample1")
-    return stage4
+    print(f"  {PASS} test_short_video")
 
 
-def test_full_match():
-    """Test on full match video (301 frames), dual tracking for 2 players."""
+def test_full_video(video_path: str):
+    """End-to-end dual-tracking run over an opening match window."""
+    cap = cv2.VideoCapture(video_path)
+    try:
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    finally:
+        cap.release()
+    frame_end = max(0, min(300, total_frames - 1))
+
     stage4 = _run_video_test(
-        "examples/PXL_20260731_213006035.mp4", (0, 300), expected_tracks=2,
+        video_path, (0, frame_end), expected_tracks=2,
         single_player_mode=False,
     )
-    print(f"  {PASS} test_full_match")
-    return stage4
+    print(f"  {PASS} test_full_video")
 
 
 # ---------------------------------------------------------------------------
@@ -518,10 +533,19 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description="Stage 4 tactical analysis tests")
     parser.add_argument(
-        "--quick", action="store_true",
-        help="run synthetic tests only (skip YOLO video tests)",
+        "--video-short", action="store_true",
+        help="run the single-track end-to-end test; VIDEO must follow",
     )
+    parser.add_argument(
+        "--video-full", action="store_true",
+        help="run the dual-track end-to-end test; VIDEO must follow",
+    )
+    parser.add_argument("video", nargs="?", help="recording for the video tests")
     args = parser.parse_args()
+
+    if (args.video_short or args.video_full) and not args.video:
+        print("Usage: python3 tests/test_stage4_tactical.py [VIDEO [--video-short] [--video-full]]")
+        sys.exit(2)
 
     print("=" * 60)
     print("STAGE 4 TACTICAL ANALYSIS TESTS")
@@ -539,15 +563,23 @@ if __name__ == "__main__":
             import traceback
             traceback.print_exc()
 
-    if not args.quick:
-        for test_fn in (test_sample1, test_full_match):
-            try:
-                test_fn()
-            except Exception as error:
-                failures.append(test_fn.__name__)
-                print(f"  {FAIL} {test_fn.__name__}: {error}")
-                import traceback
-                traceback.print_exc()
+    video_tests = []
+    if args.video:
+        if args.video_short:
+            video_tests.append((test_short_video, args.video, args.video_short))
+        if args.video_full:
+            video_tests.append((test_full_video, args.video, args.video_full))
+        if not args.video_short and not args.video_full:
+            video_tests.append((test_short_video, args.video, args.video_short))
+
+    for test_fn, video_path, *_ in video_tests:
+        try:
+            test_fn(video_path)
+        except Exception as error:
+            failures.append(test_fn.__name__)
+            print(f"  {FAIL} {test_fn.__name__}: {error}")
+            import traceback
+            traceback.print_exc()
 
     print("=" * 60)
     if failures:

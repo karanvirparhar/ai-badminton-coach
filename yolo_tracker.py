@@ -9,10 +9,8 @@ separate embedding model needed. Court-space tracking is invariant to side
 swaps, so no re-identification logic is required at set boundaries.
 """
 
-import os
 from typing import Optional
 
-import cv2
 import numpy as np
 from ultralytics import YOLO
 

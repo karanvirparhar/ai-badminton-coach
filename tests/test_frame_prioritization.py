@@ -193,7 +193,7 @@ def test_near_side_calibration():
         config=_config(),
     )
     assert pf.near_half == "low_x", f"calibration failed: {pf.near_half}"
-    # Rally-end drop window (84-89) removed; near frames are 0-44.
+    # Rally-end drop window (84-89) keeps frames 45-89 out of the near-side list.
     assert pf.near_side_frames == list(range(45)), (
         f"near-side frames wrong: {pf.near_side_frames}"
     )

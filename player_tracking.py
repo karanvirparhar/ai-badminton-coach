@@ -23,7 +23,7 @@ from pipeline import (
     PlayerDetection, FrameDetections, PipelineConfig, NEAR_BBOX_AREA
 )
 from court_homography import CourtHomography
-from player_identity import DualIdentityLabeler, get_reidentifier, _proportion_descriptor
+from player_identity import DualIdentityLabeler, get_reidentifier
 from yolo_tracker import (
     YOLOPoseTracker,
     KEYPOINT_NOSE, KEYPOINT_LEFT_SHOULDER, KEYPOINT_RIGHT_SHOULDER,

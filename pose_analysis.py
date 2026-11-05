@@ -9,7 +9,6 @@ leading into ``player_tracking``.
 
 import os
 import tempfile
-from types import SimpleNamespace
 
 import cv2
 import mediapipe as mp

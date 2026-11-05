@@ -300,11 +300,8 @@ def run_all_tests(video_path: str):
 
 
 if __name__ == "__main__":
-    # Use example video
-    video_path = "examples/sample1.mp4"
-    
-    if len(sys.argv) > 1:
-        video_path = sys.argv[1]
-    
-    success = run_all_tests(video_path)
+    if len(sys.argv) != 2:
+        print("Usage: python3 tests/test_stage1_homography.py VIDEO")
+        sys.exit(2)
+    success = run_all_tests(sys.argv[1])
     sys.exit(0 if success else 1)

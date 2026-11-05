@@ -1,14 +1,12 @@
 """
 Single-Player MLLM Pipeline Test.
 
-Runs the complete single-player pipeline with shuttle tracking, biomechanics,
-and ReID verification on the full match video.
+Runs the complete single-player pipeline (shuttle tracking, stroke/footwork
+classification, ReID-verified identity) end to end.
 
 Usage:
-    python3 tests/test_single_player_mllm.py [run_id] [--annotate]
-
-Example:
-    python3 tests/test_single_player_mllm.py 025 --annotate
+    python3 tests/test_single_player_mllm.py VIDEO [--annotate]
+        [--frame-start N] [--frame-end N] [--output-dir DIR]
 """
 
 import sys
@@ -23,60 +21,47 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from pipeline import PipelineConfig, perform_match_analysis, render_match_annotation
 
 
-VIDEO_PATH = "examples/PXL_20260731_213006035.mp4"
-
-
 def run_single_player_mllm(
-    run_id: str = "025",
+    video_path: str,
     annotate: bool = False,
     frame_bounds: tuple = None,
+    output_dir: str = None,
 ) -> dict:
+    """Run the single-player pipeline end to end on one recording.
+
+    No seed is given, so the pipeline's near-side auto-pick keeps the
+    harness video-agnostic. Returns timing and output paths.
     """
-    Run single-player MLLM pipeline on full match video.
-    
-    Args:
-        run_id: Run identifier (e.g., "025" -> examples/run025/)
-        annotate: Whether to render annotated video
-        frame_bounds: Optional (start, end) frame range
-        
-    Returns:
-        Dictionary with timing and output paths
-    """
-    output_dir = Path(f"examples/run{run_id}")
+    output_dir = Path(output_dir or Path("outputs") / Path(video_path).stem)
     output_dir.mkdir(parents=True, exist_ok=True)
-    
+
     print("=" * 60)
-    print(f"SINGLE-PLAYER MLLM PIPELINE RUN {run_id}")
+    print("SINGLE-PLAYER MLLM PIPELINE RUN")
     print("=" * 60)
-    print(f"Video: {VIDEO_PATH}")
+    print(f"Video: {video_path}")
     print(f"Output: {output_dir}")
     if frame_bounds:
         print(f"Frame bounds: {frame_bounds}")
     print()
     
-    # MLLM-optimized single-player config
+    # MLLM-optimized speed config; identity matching uses PipelineConfig
+    # defaults (0.78 cosine near-side match in coach mode).
     config = PipelineConfig(
         single_player_mode=True,
         use_reid=True,
         player_stride=8,
         player_target_imgsz=320,
-        reid_seed_frames=20,
-        reid_match_threshold=0.40,
-        reid_confirm_frames=2,
-        reid_cooldown_frames=30,
-        max_track_jump_m=5.0,
-        enable_stroke_classification=True,
-        enable_footwork_classification=True,
         homography_precompute=False,
     )
-    
-    # Player seed (chosen player)
-    player_seed = {"bbox_px": (400, 400, 200, 400), "frame_number": 100}
+
+    # No seed: the pipeline's near-side auto-pick keeps the harness
+    # video-agnostic.
+    player_seed = None
     
     print("[PIPELINE] Running single-player analysis...")
     pipeline_start = time.time()
     result = perform_match_analysis(
-        VIDEO_PATH,
+        video_path,
         player_seed=player_seed,
         config=config,
         frame_bounds=frame_bounds,
@@ -88,8 +73,7 @@ def run_single_player_mllm(
     # Save telemetry JSON
     telemetry_path = output_dir / "telemetry.json"
     telemetry_data = {
-        "run_id": run_id,
-        "video": VIDEO_PATH,
+        "video": str(video_path),
         "frame_bounds": frame_bounds,
         "config": {
             "single_player_mode": True,
@@ -164,7 +148,7 @@ def run_single_player_mllm(
     if annotate:
         print("[STAGE 5] Rendering annotated video...")
         annotate_start = time.time()
-        stage5 = render_match_annotation(result, VIDEO_PATH, player_seed=player_seed)
+        stage5 = render_match_annotation(result, video_path, player_seed=player_seed)
         annotate_time = time.time() - annotate_start
         print(f"[STAGE 5] Completed in {annotate_time:.1f}s")
         print()
@@ -206,7 +190,6 @@ def run_single_player_mllm(
     print(f"Telemetry: {telemetry_path}")
     
     return {
-        "run_id": run_id,
         "pipeline_time": pipeline_time,
         "annotate_time": annotate_time,
         "total_time": total_time,
@@ -218,21 +201,26 @@ def run_single_player_mllm(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Single-player MLLM pipeline test")
-    parser.add_argument("run_id", nargs="?", default="025", help="Run ID (default: 025)")
+    parser = argparse.ArgumentParser(description="Single-player MLLM pipeline harness")
+    parser.add_argument("video", help="recording to analyze")
     parser.add_argument("--annotate", action="store_true", help="Run Stage 5 annotation")
     parser.add_argument("--frame-start", type=int, help="Start frame")
     parser.add_argument("--frame-end", type=int, help="End frame")
+    parser.add_argument(
+        "--output-dir",
+        help="Output directory (default: outputs/<video stem>)",
+    )
     args = parser.parse_args()
-    
+
     frame_bounds = None
     if args.frame_start is not None and args.frame_end is not None:
         frame_bounds = (args.frame_start, args.frame_end)
-    
+
     result = run_single_player_mllm(
-        run_id=args.run_id,
+        video_path=args.video,
         annotate=args.annotate,
         frame_bounds=frame_bounds,
+        output_dir=args.output_dir,
     )
     
     # Exit code based on success

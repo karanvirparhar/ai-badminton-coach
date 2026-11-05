@@ -121,13 +121,6 @@ class PlaySpanSummary:
         return sum(end - start + 1 for start, end in self.spans)
 
 
-def _percentile(values: List[float], p: float) -> float:
-    """Safe percentile helper for plain lists."""
-    if not values:
-        return 0.0
-    return float(np.percentile(np.asarray(values, dtype=np.float64), p))
-
-
 def _align_translation(
     warped: np.ndarray, background: np.ndarray
 ) -> Tuple[np.ndarray, Tuple[float, float]]:
@@ -555,21 +548,6 @@ def detect_play_spans(
         f"dead={len(dead_regions)} regions / {dead_seconds:.0f}s"
     )
     return summary
-
-
-def compress_play_spans(
-    spans: List[Tuple[int, int]], min_frames: int = 1
-) -> List[Tuple[int, int]]:
-    """Sort and merge spans, dropping those shorter than min_frames."""
-    out: List[Tuple[int, int]] = []
-    for start, end in sorted(spans):
-        if end - start + 1 < min_frames:
-            continue
-        if out and start <= out[-1][1]:
-            out[-1] = (out[-1][0], max(out[-1][1], end))
-        else:
-            out.append((start, end))
-    return out
 
 
 if __name__ == "__main__":

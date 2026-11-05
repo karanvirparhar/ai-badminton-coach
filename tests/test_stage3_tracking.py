@@ -8,6 +8,9 @@ Verifies the pipeline-default single-player coach tracking:
 - Cubic spline interpolation for gaps <=10 frames
 - RTS smoothing + Savitzky-Golay
 - ReID-verified identity from Stage 2 embeddings (near-side crops)
+
+Usage:
+    python3 tests/test_stage3_tracking.py VIDEO [--frame-start N] [--frame-end N]
 """
 
 import sys
@@ -82,27 +85,41 @@ def test_tracking_single_player(video_path: str, frame_bounds: tuple):
     return stage3
 
 
-def test_sample1():
-    """Test on sample1.mp4 (short clip, 31 frames, single player visible)."""
-    video_path = "examples/sample1.mp4"
-    return test_tracking_single_player(video_path, (0, 30))
-
-
-def test_full_match_window():
-    """Test on a full-match window (301 frames)."""
-    video_path = "examples/PXL_20260731_213006035.mp4"
-    return test_tracking_single_player(video_path, (0, 300))
-
-
 if __name__ == "__main__":
+    import argparse
+
+    import cv2
+
+    parser = argparse.ArgumentParser(description="Stage 3 single-player tracking test")
+    parser.add_argument("video", help="recording to analyze")
+    parser.add_argument("--frame-start", type=int, default=0, help="first frame (default 0)")
+    parser.add_argument(
+        "--frame-end",
+        type=int,
+        default=None,
+        help="last frame inclusive (default: min(300, total frames - 1))",
+    )
+    args = parser.parse_args()
+
+    def _default_end_frame(path: str) -> int:
+        """Last frame of the default 301-frame window for this recording."""
+        cap = cv2.VideoCapture(path)
+        try:
+            total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        finally:
+            cap.release()
+        return max(0, min(300, total - 1))
+
+    frame_end = args.frame_end
+    if frame_end is None:
+        frame_end = _default_end_frame(args.video)
+
     print("=" * 60)
     print("STAGE 3 TRACKING TESTS (single-player default)")
     print("=" * 60)
 
     try:
-        test_sample1()
-        print("\n" + "=" * 60)
-        test_full_match_window()
+        test_tracking_single_player(args.video, (args.frame_start, frame_end))
         print("\n" + "=" * 60)
         print("ALL TESTS PASSED")
         print("=" * 60)

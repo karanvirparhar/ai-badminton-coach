@@ -771,12 +771,11 @@ def _run_extraction_worker(job, video_path, mode, player_record,
 def _segment_rallies_in_window(video_path, start_frame, end_frame):
   """Rally spans inside the confirmed window (dense motion decode; lazy).
 
-  The stage pipeline segments rallies itself — play spans in Stage 1.5 and
-  rally rows in Stage 4 — so the app no longer decodes the window a second
-  time just to have rally boundaries. Only the paths the pipeline does not
-  replace ask for this: the serve-moment fallback of the player scan and
-  the legacy extraction engine. Bounded to the window, so the decode costs
-  one-for-one with the trim.
+  The stage pipeline segments rallies itself (play spans in Stage 1.5 and
+  rally rows in Stage 4). Only the paths the pipeline does not replace ask
+  for this: the serve-moment fallback of the player scan and the legacy
+  extraction engine. Bounded to the window, so the decode costs one-for-one
+  with the trim.
   """
   capture = cv2.VideoCapture(video_path)
   fps = capture.get(cv2.CAP_PROP_FPS) or 30

@@ -76,21 +76,6 @@ def _evidence_by_frame(stage3_output: Any) -> Dict[int, Dict[str, Dict[str, Any]
     return evidence
 
 
-def _tracks_by_label(stage3_output: Any) -> Dict[str, List[Any]]:
-    """label -> [tracks], best coverage first (fallback identity source)."""
-    if stage3_output is None:
-        return {}
-    grouped: Dict[str, List[Any]] = {}
-    label_map = stage3_output.track_id_to_label or {}
-    for track_id, track in stage3_output.tracks.items():
-        label = label_map.get(track_id) or track.player_label
-        if label in _LABEL_SLOT:
-            grouped.setdefault(label, []).append(track)
-    for label, tracks in grouped.items():
-        tracks.sort(key=lambda track: track.coverage_ratio, reverse=True)
-    return grouped
-
-
 def _keypoint_conf(entry: Dict[str, Any]) -> Optional[List[float]]:
     conf = entry.get("keypoint_conf")
     if isinstance(conf, (list, tuple)) and conf:

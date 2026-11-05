@@ -14,7 +14,6 @@ import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import cv2
-import numpy as np
 from court_homography import build_homography_for_video
 from player_detection import run_player_detection, get_ankle_midpoint, is_point_in_court
 from pipeline import PipelineConfig
@@ -211,7 +210,8 @@ def run_all_tests(video_path: str):
 
 
 if __name__ == "__main__":
-    import sys
-    video_path = sys.argv[1] if len(sys.argv) > 1 else "examples/sample1.mp4"
-    success = run_all_tests(video_path)
+    if len(sys.argv) != 2:
+        print("Usage: python3 tests/test_stage2_detection.py VIDEO")
+        sys.exit(2)
+    success = run_all_tests(sys.argv[1])
     sys.exit(0 if success else 1)
