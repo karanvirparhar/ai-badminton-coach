@@ -10,17 +10,11 @@ Upload a badminton video and get AI coaching feedback. The app analyzes your mov
 
 ### Trim to the Real Match
 
-Recordings often start with warm-up and end with post-match footage. After selecting a video, the app shows a trim bar with frame previews at each boundary. Drag the handles to the first serve and past the last point, check the two pictures, then click **Analyze Video**. Or check "Analyze the full video instead" to skip trimming.
-
-The analysis only processes frames inside your confirmed window — nothing is auto-trimmed.
+Drag the handles to the first serve and past the last point. The analysis only runs on frames inside your window.
 
 ### Pick Your Player
 
-Before analysis starts, you'll see a portrait of each detected player. Pick yourself. The app tracks that player through the entire match, even when players switch ends between sets. If both players look identical, the app flags uncertain frames instead of guessing.
-
-### Annotated Video
-
-The **Generate annotated video** button creates a rally reel with dead time removed. Each player gets a persistent label (**Player** and **Opponent**) that follows them through court swaps. If shuttle tracking is enabled, the app also measures shuttle speed, contact height, and shot type.
+Pick your portrait before analysis. The app tracks you through the whole match, even when sides switch. If players look identical, uncertain frames are flagged.
 
 ## Requirements
 
@@ -68,22 +62,21 @@ Use a smaller model if needed and change it in the app sidebar.
 streamlit run app.py
 ```
 
-1. **Browse files** to pick a video — analysis starts in background immediately
-2. **Pick your player** when the picker appears
-3. **Click Analyze Video** — extracts movement and shuttle data (no AI yet)
-4. **Read the report** — streams word by word as it's generated
-5. **Chat with your coach** (right panel) — ask about specific moments, numbers, or the feedback
+1. **Browse files** — pick a video (analysis starts in background)
+2. **Pick your player** — when the picker appears
+3. **Click Analyze Video** — extracts movement/shuttle data
+4. **Read the report** — streams as it's generated
+5. **Chat with your coach** — right panel, ask anything
 
-Switching AI models (Ollama/Gemini) only changes the report and chat, not the video analysis.
+Switching AI models only changes the report and chat, not the video analysis.
 
 ## Chat with Your Coach
 
-After data extraction, a chat panel opens on the right. You can:
-- Ask about the feedback ("Why did you say my arm was bent?")
-- Ask about a moment ("How do I improve the shot at 7 seconds?")
-- Ask about numbers ("What was the peak shuttle speed?")
+After data extraction, a chat panel opens on the right. Ask about:
+- The feedback ("Why did you say my arm was bent?")
+- The numbers ("What was the peak shuttle speed?")
 
-You can chat before the full report is generated. The coach remembers the conversation for the current video + player.
+Chat works before the full report is ready. The coach remembers the conversation for the current video + player.
 
 ## Project Structure
 
