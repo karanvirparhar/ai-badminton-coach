@@ -25,8 +25,9 @@ FRAME_JPEG_QUALITY = 72
 # REEL_OUTPUT_FPS, and never carries audio, keeping uploads far below the
 # Files API size limit even for long matches.
 REEL_MAX_DIMENSION = 1280
-REEL_OUTPUT_FPS = 15
-REEL_MAX_DURATION_SEC = 600
+REEL_OUTPUT_FPS = 8
+REEL_MAX_DURATION_SEC = 60
+REEL_SKIP_THRESHOLD_SEC = 30
 
 
 class CoachConsultation:
@@ -177,7 +178,7 @@ question; describe only what is visible in them."""
       return
     raise ValueError(f"Unsupported coaching provider: {self.backend}")
 
-  def stream_match_feedback(self, video_path, match_telemetry, reel_path=None):
+  def stream_match_feedback(self, video_path, match_telemetry, reel_path=None, progress_callback=None):
     """Yield the match report incrementally as the model writes it."""
     if self.backend == "ollama":
       yield from self._stream_ollama(
@@ -196,6 +197,7 @@ question; describe only what is visible in them."""
               or []
           ),
           reel_path=reel_path,
+          progress_callback=progress_callback,
       )
       return
     raise ValueError(f"Unsupported coaching provider: {self.backend}")
@@ -1041,6 +1043,8 @@ visual context and describe only what is visible."""
       max_duration_sec=REEL_MAX_DURATION_SEC,
       output_fps=REEL_OUTPUT_FPS,
       max_dimension=REEL_MAX_DIMENSION,
+      skip_threshold_sec=REEL_SKIP_THRESHOLD_SEC,
+      progress_callback=None,
   ):
     """Concatenate the activity segments into one compact clip for Gemini.
 
@@ -1054,6 +1058,8 @@ visual context and describe only what is visible."""
     no frames could be written (callers should fall back to the original
     video).
     """
+    if progress_callback:
+      progress_callback("Preparing highlight reel...")
     capture = cv2.VideoCapture(video_path)
     if not capture.isOpened():
       capture.release()
@@ -1119,6 +1125,8 @@ visual context and describe only what is visible."""
       return None
 
     written_frames = 0
+    total_chosen_frames = sum((end - start + 1) // frame_step for start, end in chosen)
+    processed_frames = 0
     try:
       for start_frame, end_frame in chosen:
         capture.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
@@ -1132,6 +1140,10 @@ visual context and describe only what is visible."""
             frame = cv2.resize(frame, output_size, interpolation=cv2.INTER_AREA)
           writer.write(frame)
           written_frames += 1
+          processed_frames += 1
+          if progress_callback and processed_frames % 30 == 0:
+            pct = min(99, int(100 * processed_frames / max(1, total_chosen_frames)))
+            progress_callback(f"Encoding highlight reel... {pct}%")
     finally:
       capture.release()
       writer.release()
