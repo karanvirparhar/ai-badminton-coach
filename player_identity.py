@@ -12,6 +12,7 @@ scan (`scan_frame_for_players`) still surfaces candidates for the picker.
 """
 
 import math
+from itertools import combinations
 from types import SimpleNamespace
 
 import cv2
@@ -23,6 +24,9 @@ from reid import get_reidentifier
 # Same-person bar for clustering sampled candidates into persons (cosine
 # similarity of OSNet embeddings, single-link).
 PERSON_REID_SIMILARITY = 0.45
+# The center-court view in a multi-court recording is bounded horizontally.
+MAIN_COURT_PAIR_MAX_OFFSET = 0.30
+MAIN_COURT_X_BOUNDS = (0.30, 0.80)
 
 # Torso landmarks a believable "standing player" detection should show.
 _CORE_LANDMARKS = (
@@ -177,6 +181,16 @@ def _box_iou(box_a, box_b):
   return inter / union if union > 0 else 0.0
 
 
+def _candidate_center_x(candidate):
+  x, _, width, _ = candidate["bbox"]
+  return x + width / 2
+
+
+def _candidate_on_main_court(candidate, frame_width):
+  center_x = _candidate_center_x(candidate) / frame_width
+  return MAIN_COURT_X_BOUNDS[0] <= center_x <= MAIN_COURT_X_BOUNDS[1]
+
+
 def scan_frame_for_players(frame, pose, min_box_ratio=0.08):
   """Detect up to two players in one frame using overlapping pose runs.
 
@@ -241,9 +255,16 @@ def _cluster_candidates_into_persons(candidates, frame_w, frame_h):
   2. **Depth signature** (re-ID unavailable): apparent sizes close (height
      ratio ≤ 2.2) AND feet at a similar depth (bottom-y within 0.25 of the
      frame) — the old heuristic, kept only as the no-weights fallback.
-  Singles has at most two persons on court, so an over-split is folded into
-  the nearest surviving cluster.
+  When multiple courts are visible, only the pair whose combined center is
+  closest to the frame center is offered.
   """
+  candidates = [
+      candidate
+      for candidate in candidates
+      if _candidate_on_main_court(candidate, frame_w)
+  ]
+  if not candidates:
+    return []
   reidentifier = get_reidentifier()
 
   # Single-link agglomerative over a small set (≤ max_samples candidates):
@@ -300,19 +321,46 @@ def _cluster_candidates_into_persons(candidates, frame_w, frame_h):
         "candidates": [candidate],
     })
 
-  if len(clusters) > 2:
-    # Fold the over-split clusters into the nearest survivor (singles).
-    clusters.sort(key=lambda cluster: -len(cluster["candidates"]))
-    survivors = clusters[:2]
-    for cluster in clusters[2:]:
-      x, y, w, h = cluster["candidates"][0]["bbox"]
-      bottom = (y + h) / frame_h
+  def cluster_center_x(cluster):
+    return sum(
+        _candidate_center_x(candidate)
+        for candidate in cluster["candidates"]
+    ) / len(cluster["candidates"])
+
+  if len(clusters) > 1:
+    pair = min(
+        combinations(clusters, 2),
+        key=lambda current_pair: (
+            abs(
+                sum(cluster_center_x(cluster) for cluster in current_pair)
+                / 2
+                - frame_w / 2
+            ),
+            abs(
+                cluster_center_x(current_pair[0])
+                - cluster_center_x(current_pair[1])
+            ),
+            -min(len(cluster["candidates"]) for cluster in current_pair),
+        ),
+    )
+    pair_offset = abs(
+        sum(cluster_center_x(cluster) for cluster in pair) / 2
+        - frame_w / 2
+    )
+    if pair_offset <= frame_w * MAIN_COURT_PAIR_MAX_OFFSET:
+      clusters = list(pair)
+    else:
       nearest = min(
-          survivors,
-          key=lambda other: abs(other["bottom"] - bottom),
+          clusters,
+          key=lambda cluster: abs(cluster_center_x(cluster) - frame_w / 2),
       )
-      nearest["candidates"].extend(cluster["candidates"])
-    clusters = survivors
+      if abs(cluster_center_x(nearest) - frame_w / 2) <= frame_w * 0.32:
+        clusters = [nearest]
+      else:
+        clusters = []
+  elif clusters:
+    if abs(cluster_center_x(clusters[0]) - frame_w / 2) > frame_w * 0.32:
+      clusters = []
   return clusters
 
 
@@ -397,37 +445,45 @@ def _bbox_touches_edge(bbox, width, height):
 
 
 def _best_two_figure_frame(candidates, width, height):
-  """The best pair of simultaneous candidates across the sampled frames.
+  """The best simultaneous pair from the court nearest the frame center.
 
-  A frame with two simultaneous candidates is by construction two
-  different people — the ground truth person clustering cannot supply.
-  Among all such frames, the best pair is the one whose WEAKER figure is
-  clearest (pose score, then height), mirroring the serve-moment
-  extension's criterion; edge-clipped fragments never qualify. Returns the
-  two candidates, or None when no sampled frame shows two clear figures.
+  A frame with two simultaneous candidates is by construction two different
+  people. Pair center is the primary ranking signal so side-court detections
+  do not outrank the centered court on confidence alone. Edge-clipped
+  fragments never qualify.
   """
   by_frame = {}
   for candidate in candidates:
     by_frame.setdefault(candidate["frame_number"], []).append(candidate)
-  two_figure_groups = [
-      [
-          candidate
-          for candidate in group
-          if not _bbox_touches_edge(candidate["bbox"], width, height)
-      ]
-      for group in by_frame.values()
-  ]
-  two_figure_groups = [g for g in two_figure_groups if len(g) >= 2]
-  if not two_figure_groups:
+  pairs = []
+  for group in by_frame.values():
+    clean = [
+        candidate
+        for candidate in group
+        if (
+            not _bbox_touches_edge(candidate["bbox"], width, height)
+            and _candidate_on_main_court(candidate, width)
+        )
+    ]
+    for pair in combinations(clean, 2):
+      center_x = sum(_candidate_center_x(candidate) for candidate in pair) / 2
+      if abs(center_x - width / 2) <= width * MAIN_COURT_PAIR_MAX_OFFSET:
+        pairs.append(pair)
+  if not pairs:
     return None
-  best_group = max(
-      two_figure_groups,
-      key=lambda group: (
-          min(c["score"] for c in group),
-          min(c["bbox"][3] for c in group),
+  best_pair = min(
+      pairs,
+      key=lambda pair: (
+          abs(
+              sum(_candidate_center_x(candidate) for candidate in pair) / 2
+              - width / 2
+          ),
+          abs(_candidate_center_x(pair[0]) - _candidate_center_x(pair[1])),
+          -min(candidate["score"] for candidate in pair),
+          -min(candidate["bbox"][3] for candidate in pair),
       ),
   )
-  return sorted(best_group, key=lambda c: -c["score"])[:2]
+  return sorted(best_pair, key=lambda candidate: -candidate["score"])
 
 
 def find_player_candidates(video_path, max_samples=14, frame_bounds=None):
@@ -673,7 +729,7 @@ def extend_scan_with_serve_moments(video_path, scan, rallies,
       )
   ]
 
-  two_figure_frames = []
+  two_figure_candidates = []
   try:
     for rally in picks:
       start = int(rally.get("start_frame") or 0)
@@ -701,23 +757,13 @@ def extend_scan_with_serve_moments(video_path, scan, rallies,
           )
           clean.append(candidate)
         if len(clean) >= 2:
-          two_figure_frames.append((start + offset, clean))
+          two_figure_candidates.extend(clean)
   finally:
     capture.release()
 
-  if not two_figure_frames:
+  two = _best_two_figure_frame(two_figure_candidates, width, height)
+  if two is None:
     return scan
-
-  # The best two-figure frame: both detections confident, both figures
-  # large enough to identify in a portrait.
-  _, candidates = max(
-      two_figure_frames,
-      key=lambda item: (
-          min(c["score"] for c in item[1]),
-          min(c["bbox"][3] for c in item[1]),
-      ),
-  )
-  two = sorted(candidates, key=lambda c: -c["score"])[:2]
   embeddings = reidentifier.embed_crops(
       [candidate["crop_rgb"] for candidate in two]
   )

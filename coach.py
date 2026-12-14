@@ -19,6 +19,7 @@ from google.genai import types
 # FRAME_JPEG_QUALITY to keep multi-image requests small for local models.
 FRAME_MAX_DIMENSION = 640
 FRAME_JPEG_QUALITY = 72
+OLLAMA_CONTEXT_WINDOW = 32768
 
 # Reel budget for Gemini match uploads. The reel drops dead time between
 # segments, downscales to at most REEL_MAX_DIMENSION, re-encodes at
@@ -636,11 +637,9 @@ visual context and describe only what is visible."""
 
   def _stream_ollama(self, messages):
     """Yield Ollama chat deltas as they arrive (NDJSON stream)."""
-    request_body = json.dumps({
-        "model": self.model_name,
-        "stream": True,
-        "messages": messages,
-    }).encode("utf-8")
+    request_body = json.dumps(
+        self._ollama_chat_payload(messages, stream=True)
+    ).encode("utf-8")
     request = Request(
         f"{self.base_url}/api/chat",
         data=request_body,
@@ -726,11 +725,9 @@ visual context and describe only what is visible."""
           pass
 
   def _request_ollama_chat(self, messages):
-    request_body = json.dumps({
-        "model": self.model_name,
-        "stream": False,
-        "messages": messages,
-    }).encode("utf-8")
+    request_body = json.dumps(
+        self._ollama_chat_payload(messages, stream=False)
+    ).encode("utf-8")
     request = Request(
         f"{self.base_url}/api/chat",
         data=request_body,
@@ -751,6 +748,14 @@ visual context and describe only what is visible."""
       ) from error
 
     return result.get("message", {}).get("content", "")
+
+  def _ollama_chat_payload(self, messages, stream):
+    return {
+        "model": self.model_name,
+        "stream": stream,
+        "messages": messages,
+        "options": {"num_ctx": OLLAMA_CONTEXT_WINDOW},
+    }
 
   @staticmethod
   def _encode_frame(capture, frame_index, fps, max_dimension=FRAME_MAX_DIMENSION):

@@ -301,6 +301,10 @@ def render_player_picker(video_path, scan):
   and the annotated-video slot there.
   """
   st.subheader("Who should the coach watch?")
+  st.caption(
+      "Player choices prioritize players from the court closest to the "
+      "center of the video frame."
+  )
   # The picker pictures on the left; the player choice — and, rendered
   # later in the script, the open-video links — gather in a column to
   # their right, so the controls sit beside the picture they refer to
@@ -539,8 +543,8 @@ def _status_job_fragment(section, job_key, idle_label, running_caption):
 
 
 @st.fragment(run_every=1)
-def _text_job_fragment(section, job_key, running_caption):
-  """Live view of a streaming background job: the text written so far."""
+def _text_job_fragment(section, job_key, running_caption, show_status=False):
+  """Live streamed text, optionally with a persistent running status."""
   status, job = _job_state(section, job_key)
   if status is None:
     return
@@ -548,9 +552,18 @@ def _text_job_fragment(section, job_key, running_caption):
     st.rerun(scope="app")
     return
   text = "".join(job["text"])
+  if show_status:
+    elapsed = int(time.time() - job["started"])
+    status_box = st.status(
+        "Generating coaching feedback...",
+        expanded=True,
+        state="running",
+    )
+    status_box.caption(f"{running_caption} ({elapsed} s elapsed)")
+  else:
+    st.caption(running_caption)
   if text:
     st.markdown(text)
-  st.caption(running_caption)
 
 
 def _picker_hint(player_bbox):
@@ -579,6 +592,7 @@ _CHAT_ERROR = (
     "then try again."
 )
 _ANNOTATION_ERROR = "We couldn't create the annotated video."
+MATCH_PLAYER_SCAN_SAMPLES = 60
 
 
 def _run_new_pipeline(video_path, player_record, opponent_record,
@@ -761,7 +775,7 @@ def _segment_rallies_in_window(video_path, start_frame, end_frame):
 def _run_window_read_worker(job, video_path, start_frame, end_frame):
   """Read the student's confirmed window, in a thread.
 
-  What the page waits for is the player identification: a 14-frame YOLO
+  What the page waits for is the player identification: a 60-frame YOLO
   sample plus one OSNet batch — seconds, not minutes. Rally segmentation
   is NOT part of the read anymore: it decoded every window frame (~52 s
   for a 17-minute match) to duplicate work the stage pipeline does again
@@ -776,7 +790,9 @@ def _run_window_read_worker(job, video_path, start_frame, end_frame):
     total_frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
     capture.release()
     scan = find_player_candidates(
-        video_path, frame_bounds=(start_frame, end_frame)
+        video_path,
+        max_samples=MATCH_PLAYER_SCAN_SAMPLES,
+        frame_bounds=(start_frame, end_frame),
     )
     rallies = []
     if scan and len(scan.get("persons") or []) < 2:
@@ -800,16 +816,19 @@ def _run_window_read_worker(job, video_path, start_frame, end_frame):
 def _ensure_window_read(video_path, window_frames):
   """Start (or adopt) the windowed match read; None while it is running.
 
-  Keyed by the video's signature + the confirmed window: a completed read
-  is deterministic for that range, so it doubles as a process-global
-  cache — a page reload or a re-selection of the same file reuses it,
-  boundary unchanged, instead of paying the tens of seconds again.
+  Keyed by the video's signature, confirmed window, and scan density: a
+  completed read is deterministic for those inputs and doubles as a
+  process-global cache — a page reload or a re-selection of the same file
+  reuses it, boundary unchanged, instead of paying the tens of seconds again.
   Adjusting the handles commits a new window, which keys a fresh read. A
   running job is adopted across reloads (the daemon thread keeps working
   and this page receives the result). When complete, returns
   {"fps", "total_frames", "rallies", "scan"}.
   """
-  read_key = video_signature(video_path) + (tuple(window_frames),)
+  read_key = video_signature(video_path) + (
+      tuple(window_frames),
+      MATCH_PLAYER_SCAN_SAMPLES,
+  )
   status, read_job = _job_state("prepare", read_key)
   if status == "running":
     _adopt_running_job(read_job)
@@ -1025,6 +1044,8 @@ else:
       "Ollama receives a small set of sampled frames (dense near the "
       "estimated impact for practice clips; impact-anchored frames per "
       "activity window for matches, opening and closing windows first). "
+      "Match reports request a 32k-token Ollama context, which may need "
+      "additional memory. "
       "Gemini receives the full clip for practice and a highlight reel of "
       "coaching moments for matches. "
       "The local model must be running with its model pulled."
@@ -1531,6 +1552,7 @@ if video_path is not None:
               feedback_key,
               "Your coach is thinking and will provide feedback here — "
               "you can chat with them in the right panel meanwhile.",
+              show_status=True,
           )
         else:
           if report_status == "error":

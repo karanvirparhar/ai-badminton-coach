@@ -172,6 +172,10 @@ ollama pull gemma4:31b
 
 You can use a smaller model and configure it in the app's sidebar.
 
+The app requests a 32k-token Ollama context for coaching reports so match
+telemetry and sampled frames fit; this can require additional system or GPU
+memory.
+
 ## Project files
 
 - `app.py` — the web app (buttons, sidebar, flow)
